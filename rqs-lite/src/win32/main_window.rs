@@ -268,7 +268,8 @@ impl AppState {
                     self.select_visibility_combo(vis);
                     self.tray.set_visibility(vis);
                 }
-                TrayAction::ToggleAutoAccept(enabled) => {
+                TrayAction::ToggleAutoAccept => {
+                    let enabled = self.tray.is_auto_accept_checked();
                     self.config.auto_accept = enabled;
                     self.save_config_quiet("auto_accept");
                     self.send_cmd(ServiceCommand::SetAutoAccept(enabled));

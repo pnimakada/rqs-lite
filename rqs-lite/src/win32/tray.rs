@@ -14,7 +14,7 @@ use super::common::WM_APP_TRAY_EVENT;
 pub enum TrayAction {
     OpenWindow,
     SetVisibility(Visibility),
-    ToggleAutoAccept(bool),
+    ToggleAutoAccept,
     OpenDownloads,
     OpenLog,
     Quit,
@@ -114,16 +114,13 @@ impl TrayController {
         let hwnd_raw = hwnd.0 as isize;
 
         let menu_queue = Arc::clone(&queue);
-        let auto_accept_for_handler = auto_accept.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             let action = match event.id.0.as_str() {
                 "open" => Some(TrayAction::OpenWindow),
                 "vis_visible" => Some(TrayAction::SetVisibility(Visibility::Visible)),
                 "vis_temp" => Some(TrayAction::SetVisibility(Visibility::Temporarily)),
                 "vis_hidden" => Some(TrayAction::SetVisibility(Visibility::Invisible)),
-                "auto_accept" => Some(TrayAction::ToggleAutoAccept(
-                    auto_accept_for_handler.is_checked(),
-                )),
+                "auto_accept" => Some(TrayAction::ToggleAutoAccept),
                 "open_downloads" => Some(TrayAction::OpenDownloads),
                 "open_log" => Some(TrayAction::OpenLog),
                 "quit" => Some(TrayAction::Quit),
@@ -188,6 +185,10 @@ impl TrayController {
 
     pub fn set_auto_accept(&self, enabled: bool) {
         self.auto_accept.set_checked(enabled);
+    }
+
+    pub fn is_auto_accept_checked(&self) -> bool {
+        self.auto_accept.is_checked()
     }
 
     pub fn drain_actions(&self) -> Vec<TrayAction> {
