@@ -3,6 +3,7 @@ name = "rqs-lite"
 version.workspace = true
 edition = "2021"
 license.workspace = true
+build = "build.rs"
 
 [[bin]]
 name = "rqs-lite"
@@ -11,18 +12,30 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 log = "0.4"
-png = "0.18"
-rqs_lib = { path = "../core_lib" }
+# Disable `experimental` (BLE GATT + Wi-Fi Direct) so the device advertises
+# cleanly over LAN mDNS without duplicate BLE entries or BLE bandwidth-upgrade
+# stalls on port 8899/hotspot, and to keep the binary small and fast.
+rqs_lib = { path = "../core_lib", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "signal"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+png = "0.18"
 tauri-winrt-notification = "0.8"
 tray-icon = "0.25"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

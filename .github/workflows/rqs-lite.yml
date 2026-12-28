@@ -44,6 +44,9 @@ jobs:
         with:
           tool: protoc
 
+      - name: Run rqs-lite tests
+        run: cargo test -p rqs-lite --target x86_64-pc-windows-msvc
+
       - name: Check rqs-lite with clippy
         run: cargo clippy -p rqs-lite --target x86_64-pc-windows-msvc -- -D warnings
 
@@ -71,7 +74,7 @@ jobs:
             TITLE="rqs-lite (Latest Portable Build)"
           fi
           EXE="target/x86_64-pc-windows-msvc/release-lite/rqs-lite.exe"
-          NOTES="Portable Windows Quick Share tray app built from https://github.com/asulwer/rquickshare (no Tauri/WebView2). Put \`rqs-lite.exe\` in any folder—\`config.json\` and \`downloads/\` are stored right beside it."
+          NOTES="Portable Windows Quick Share receiver with native tray UI, Accept/Decline popup, live progress, full settings, and file logging. Based on https://github.com/asulwer/rquickshare."
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${EXE}" --clobber
           else
