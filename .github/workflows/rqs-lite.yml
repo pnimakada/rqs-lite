@@ -1,8 +1,9 @@
-name: Build rqs-lite (Windows)
+name: Build & Release rqs-lite (Windows)
 
 on:
   push:
-    branches: ["master"]
+    branches: ["main", "master"]
+    tags: ["v*"]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -17,6 +18,9 @@ on:
       - "rqs-lite/**"
       - ".github/workflows/rqs-lite.yml"
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -52,3 +56,26 @@ jobs:
           name: rqs-lite-windows-x86_64
           path: target/x86_64-pc-windows-msvc/release-lite/rqs-lite.exe
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TITLE="rqs-lite ${TAG}"
+          else
+            TAG="latest"
+            TITLE="rqs-lite (Latest Portable Build)"
+          fi
+          EXE="target/x86_64-pc-windows-msvc/release-lite/rqs-lite.exe"
+          NOTES="Portable Windows Quick Share tray app built from https://github.com/asulwer/rquickshare (no Tauri/WebView2). Put \`rqs-lite.exe\` in any folder—\`config.json\` and \`downloads/\` are stored right beside it."
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${EXE}" --clobber
+          else
+            gh release create "${TAG}" "${EXE}" \
+              --title "${TITLE}" \
+              --notes "${NOTES}"
+          fi
