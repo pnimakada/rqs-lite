@@ -1,0 +1,28 @@
+[package]
+name = "rqs-lite"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+
+[[bin]]
+name = "rqs-lite"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+log = "0.4"
+png = "0.18"
+rqs_lib = { path = "../core_lib" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "signal"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tauri-winrt-notification = "0.8"
+tray-icon = "0.25"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

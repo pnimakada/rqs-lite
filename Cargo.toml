@@ -1,5 +1,5 @@
 [workspace]
-members = ["core_lib", "app/main/src-tauri"]
+members = ["core_lib", "app/main/src-tauri", "rqs-lite"]
 resolver = "2"
 
 # Single source of truth for the version. Both crates inherit it via
@@ -24,3 +24,11 @@ license = "GPL-3.0-only"
 # transfers are bound by the network and Bluetooth, not the CPU.
 lto = "thin"
 opt-level = 3
+
+# Size-optimized profile for the standalone portable rqs-lite binary.
+[profile.release-lite]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
