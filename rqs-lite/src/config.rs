@@ -24,6 +24,8 @@ pub struct AppConfig {
     pub start_minimized: bool,
     /// Keep running in the tray when the main window is closed.
     pub close_to_tray: bool,
+    /// Register an Explorer context menu entry ("Send with rqs-lite").
+    pub shell_context_menu: bool,
     /// Optional log filter override (e.g. `"info"`, `"debug"`).
     pub log_level: Option<String>,
 }
@@ -39,6 +41,7 @@ impl Default for AppConfig {
             autostart: false,
             start_minimized: false,
             close_to_tray: true,
+            shell_context_menu: true,
             log_level: None,
         }
     }
@@ -239,6 +242,7 @@ mod tests {
         assert!(!cfg.autostart);
         assert!(!cfg.start_minimized);
         assert!(cfg.close_to_tray);
+        assert!(cfg.shell_context_menu);
         assert_eq!(cfg.log_level, None);
     }
 
@@ -321,6 +325,7 @@ mod tests {
             autostart: true,
             start_minimized: true,
             close_to_tray: false,
+            shell_context_menu: false,
             log_level: Some("debug".to_string()),
         };
 
@@ -334,6 +339,7 @@ mod tests {
         assert_eq!(loaded.autostart, original.autostart);
         assert_eq!(loaded.start_minimized, original.start_minimized);
         assert_eq!(loaded.close_to_tray, original.close_to_tray);
+        assert_eq!(loaded.shell_context_menu, original.shell_context_menu);
         assert_eq!(loaded.log_level, original.log_level);
 
         fs::remove_dir_all(&dir).expect("clean up temp dir");
@@ -350,6 +356,7 @@ mod tests {
         assert_eq!(loaded.visibility, Visibility::Invisible);
         assert!(loaded.auto_accept);
         assert!(loaded.close_to_tray);
+        assert!(loaded.shell_context_menu);
 
         fs::write(&path, r#"{"visible": true}"#).expect("write legacy true");
         let loaded_true = AppConfig::load(&path);
@@ -372,6 +379,7 @@ mod tests {
 
         let loaded = AppConfig::load(&path);
         assert_eq!(loaded.visibility, Visibility::Visible);
+        assert!(loaded.shell_context_menu);
         assert!(path.exists());
 
         fs::remove_dir_all(&dir).expect("clean up temp dir");
@@ -388,6 +396,7 @@ mod tests {
         assert_eq!(loaded.visibility, Visibility::Visible);
         assert!(!loaded.auto_accept);
         assert!(loaded.close_to_tray);
+        assert!(loaded.shell_context_menu);
 
         fs::remove_dir_all(&dir).expect("clean up temp dir");
     }

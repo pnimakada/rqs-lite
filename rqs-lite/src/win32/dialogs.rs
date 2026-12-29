@@ -2,18 +2,20 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, ShellExecuteW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
-    SIGDN_FILESYSPATH,
+    FileOpenDialog, IFileOpenDialog, ShellExecuteW, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -61,6 +63,56 @@ pub fn pick_folder(owner: HWND, title: &str) -> Option<PathBuf> {
         Err(e) => {
             log::debug!("Folder picker closed without selection: {e}");
             None
+        }
+    }
+}
+
+/// Open the modern Windows multi-file picker dialog (`IFileOpenDialog`).
+pub fn pick_files(owner: HWND, title: &str) -> Vec<PathBuf> {
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let should_uninit = hr.is_ok();
+
+    let picked = (|| -> Result<Vec<PathBuf>> {
+        let dialog: IFileOpenDialog =
+            unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
+                .context("creating FileOpenDialog")?;
+        let opts = unsafe { dialog.GetOptions() }.context("getting FileOpenDialog options")?;
+        unsafe {
+            dialog.SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST)
+        }
+        .context("setting file picker options")?;
+
+        let title_wide = to_wide(title);
+        unsafe { dialog.SetTitle(PCWSTR(title_wide.as_ptr())) }.context("setting dialog title")?;
+
+        unsafe { dialog.Show(Some(owner)) }.context("showing file picker")?;
+        let array = unsafe { dialog.GetResults() }.context("getting selected files")?;
+        let count = unsafe { array.GetCount() }.context("getting selected file count")?;
+        let mut paths = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let item = unsafe { array.GetItemAt(i) }.context("getting selected file item")?;
+            let raw_path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
+                .context("getting file display name")?;
+            let path_res = unsafe { raw_path.to_string() }.context("decoding file UTF-16 path");
+            unsafe {
+                CoTaskMemFree(Some(raw_path.0.cast()));
+            }
+            paths.push(PathBuf::from(path_res?));
+        }
+        Ok(paths)
+    })();
+
+    if should_uninit {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    match picked {
+        Ok(paths) => paths,
+        Err(e) => {
+            log::debug!("File picker closed without selection: {e}");
+            Vec::new()
         }
     }
 }
@@ -157,4 +209,50 @@ pub fn copy_text_to_clipboard(owner: HWND, text: &str) -> Result<()> {
     }
 
     result
+}
+
+/// Read UTF-8 text from the Windows clipboard (`CF_UNICODETEXT`).
+pub fn read_clipboard_text(owner: HWND) -> Option<String> {
+    if let Err(e) = unsafe { OpenClipboard(Some(owner)) } {
+        log::debug!("OpenClipboard failed: {e}");
+        return None;
+    }
+
+    let text = (|| -> Option<String> {
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT) }.ok()?;
+        if handle.is_invalid() {
+            return None;
+        }
+        let hmem = HGLOBAL(handle.0);
+        let byte_len = unsafe { GlobalSize(hmem) };
+        if byte_len < std::mem::size_of::<u16>() {
+            return None;
+        }
+        let ptr = unsafe { GlobalLock(hmem) } as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+
+        const MAX_CLIPBOARD_U16: usize = 1024 * 1024;
+        let max_len = (byte_len / std::mem::size_of::<u16>()).min(MAX_CLIPBOARD_U16);
+        let slice = unsafe { std::slice::from_raw_parts(ptr, max_len) };
+        let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let decoded = String::from_utf16_lossy(&slice[..nul_pos]);
+
+        if let Err(e) = unsafe { GlobalUnlock(hmem) } {
+            log::debug!("GlobalUnlock returned: {e}");
+        }
+
+        if decoded.is_empty() {
+            None
+        } else {
+            Some(decoded)
+        }
+    })();
+
+    if let Err(e) = unsafe { CloseClipboard() } {
+        log::warn!("CloseClipboard failed: {e}");
+    }
+
+    text
 }

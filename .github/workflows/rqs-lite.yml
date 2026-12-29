@@ -3,7 +3,7 @@ name: Build & Release rqs-lite (Windows)
 on:
   push:
     branches: ["main", "master"]
-    tags: ["v*"]
+    tags: ["v*", "V*"]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -69,20 +69,23 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF_NAME}"
             TITLE="rqs-lite ${TAG}"
+            LATEST_ARGS=(--latest)
           else
             TAG="latest"
             TITLE="rqs-lite (Latest Portable Build)"
+            LATEST_ARGS=()
           fi
           EXE="target/x86_64-pc-windows-msvc/release-lite/rqs-lite.exe"
           NOTES="$(printf '%s\n\n%s\n\n%s' \
             '> **Unofficial project:** Not made, endorsed, or supported by https://github.com/asulwer/rquickshare. Please report any issues at https://github.com/pnimakada/rqs-lite/issues.' \
-            'Portable Windows Quick Share **receive-only** tray app with a native Win32 UI, Accept/Decline popup, live progress, full settings, and file logging.' \
-            '**Note:** Bluetooth and hotspot transfers are turned off—both devices must be on the same local Wi-Fi/LAN network. Put `rqs-lite.exe` in any folder; `config.json`, `rqs-lite.log`, and `downloads/` are stored right beside it.')"
+            'Portable Windows Quick Share two-way LAN **send & receive** tray app with a native 3-tab Win32 UI (files, images, text/links, QR code sending for hidden phones, drag-and-drop, Explorer right-click "Send to nearby devices", Accept/Decline popup, live progress, full settings, and file logging).' \
+            '**Note:** Bluetooth and hotspot transfers are disabled — both devices must be on the same local Wi-Fi/LAN network. Put `rqs-lite.exe` in any folder; `config.json`, `rqs-lite.log`, and `downloads/` are stored right beside it.')"
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release edit "${TAG}" --title "${TITLE}" --notes "${NOTES}"
+            gh release edit "${TAG}" --title "${TITLE}" --notes "${NOTES}" "${LATEST_ARGS[@]}"
             gh release upload "${TAG}" "${EXE}" --clobber
           else
             gh release create "${TAG}" "${EXE}" \
               --title "${TITLE}" \
-              --notes "${NOTES}"
+              --notes "${NOTES}" \
+              "${LATEST_ARGS[@]}"
           fi

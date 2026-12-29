@@ -1,13 +1,48 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rqs_lib::channel::{ChannelAction, ChannelMessage};
-use rqs_lib::Visibility;
+use rqs_lib::channel::{ChannelAction, ChannelMessage, TransferType};
+use rqs_lib::{DeviceType, EndpointInfo, State, Visibility};
 
 use crate::config::AppConfig;
 
 pub const MAX_HISTORY: usize = 50;
 const TEXT_PREVIEW_CHARS: usize = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferDirection {
+    Inbound,
+    Outbound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferPhase {
+    WaitingForRemoteAccept,
+    Transferring,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiscoveredPeer {
+    pub id: String,
+    pub name: String,
+    pub addr: String,
+    pub device_type: DeviceType,
+    pub qr_match: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PeerUpdate {
+    Upsert(DiscoveredPeer),
+    Remove(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct OutboundContext {
+    pub target_name: String,
+    pub summary: String,
+    pub kind: TransferKind,
+}
 
 #[derive(Debug, Clone)]
 pub enum ServiceCommand {
@@ -16,8 +51,24 @@ pub enum ServiceCommand {
     SetDownloadPath(PathBuf),
     SetAutoAccept(bool),
     Reannounce,
-    RespondTransfer { id: String, action: ChannelAction },
-    CancelTransfer { id: String },
+    StartDiscovery,
+    StartQrDiscovery,
+    StopDiscovery,
+    SendFiles {
+        peer: DiscoveredPeer,
+        files: Vec<PathBuf>,
+    },
+    SendText {
+        peer: DiscoveredPeer,
+        text: String,
+    },
+    RespondTransfer {
+        id: String,
+        action: ChannelAction,
+    },
+    CancelTransfer {
+        id: String,
+    },
     Shutdown,
 }
 
@@ -32,8 +83,11 @@ pub struct PendingRequest {
 #[derive(Debug, Clone)]
 pub struct ActiveTransfer {
     pub id: String,
-    pub sender_name: String,
+    pub direction: TransferDirection,
+    pub phase: TransferPhase,
+    pub peer_name: String,
     pub summary: String,
+    pub pin_code: Option<String>,
     pub ack_bytes: u64,
     pub total_bytes: u64,
     pub percent: u32,
@@ -50,7 +104,8 @@ pub enum TransferKind {
 pub struct TransferRecord {
     #[cfg(test)]
     pub id: String,
-    pub sender_name: String,
+    pub direction: TransferDirection,
+    pub peer_name: String,
     pub summary: String,
     pub status: String,
     pub kind: TransferKind,
@@ -65,6 +120,7 @@ pub struct UiSnapshot {
     pub log_file: PathBuf,
     pub active_transfer: Option<ActiveTransfer>,
     pub history: Vec<TransferRecord>,
+    pub launch_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,9 +132,18 @@ pub enum UiEvent {
     TransferProgress(Option<ActiveTransfer>),
     TransferFinished(TransferRecord),
     VisibilityChanged(Visibility),
+    PeerDiscovered(DiscoveredPeer),
+    PeerRemoved {
+        id: String,
+    },
+    DiscoveryStateChanged {
+        active: bool,
+        qr_url: Option<String>,
+    },
+    SendError(String),
     #[cfg(not(target_os = "windows"))]
     ToastComplete {
-        sender_name: String,
+        title: String,
         detail: String,
     },
 }
@@ -116,13 +181,38 @@ pub fn sender_name(msg: &ChannelMessage) -> String {
         .unwrap_or_else(|| "Unknown device".to_string())
 }
 
+pub fn display_file_name(path_or_name: &str) -> String {
+    let trimmed = path_or_name.trim_end_matches(['/', '\\']);
+    let candidate = trimmed
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(path_or_name);
+    if candidate.len() == 2 && candidate.as_bytes()[1] == b':' {
+        return path_or_name.to_string();
+    }
+    Path::new(candidate)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| candidate.to_string())
+}
+
+pub fn text_preview(text: &str) -> String {
+    let preview: String = text.chars().take(TEXT_PREVIEW_CHARS).collect();
+    if text.chars().count() > TEXT_PREVIEW_CHARS {
+        format!("{preview}...")
+    } else {
+        preview
+    }
+}
+
 pub fn summarize_request(msg: &ChannelMessage) -> String {
     let Some(meta) = msg.meta.as_ref() else {
         return String::new();
     };
     if let Some(files) = meta.files.as_ref() {
         if files.len() == 1 {
-            return files[0].clone();
+            return display_file_name(&files[0]);
         }
         if !files.is_empty() {
             return format!("{} files", files.len());
@@ -140,32 +230,74 @@ pub fn summarize_completion(msg: &ChannelMessage) -> String {
     };
     if let Some(files) = meta.files.as_ref() {
         if files.len() == 1 {
-            return files[0].clone();
+            return display_file_name(&files[0]);
         }
         if !files.is_empty() {
             return format!("{} files saved", files.len());
         }
     }
     if let Some(text) = meta.text_payload.as_ref() {
-        let preview: String = text.chars().take(TEXT_PREVIEW_CHARS).collect();
-        return if text.chars().count() > TEXT_PREVIEW_CHARS {
-            format!("{preview}...")
-        } else {
-            preview
-        };
+        return text_preview(text);
     }
     "Transfer finished".to_string()
 }
 
-pub fn active_transfer_from_message(msg: &ChannelMessage) -> Option<ActiveTransfer> {
-    let meta = msg.meta.as_ref()?;
+fn resolve_peer_name(msg: &ChannelMessage, outbound: Option<&OutboundContext>) -> String {
+    msg.meta
+        .as_ref()
+        .and_then(|meta| meta.source.as_ref())
+        .map(|src| src.name.as_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| outbound.map(|ctx| ctx.target_name.clone()))
+        .unwrap_or_else(|| "Unknown device".to_string())
+}
+
+pub fn active_transfer_from_message(
+    msg: &ChannelMessage,
+    outbound: Option<&OutboundContext>,
+) -> Option<ActiveTransfer> {
+    if msg.meta.is_none() && outbound.is_none() {
+        return None;
+    }
+
+    let direction = if msg.rtype == Some(TransferType::Outbound) || outbound.is_some() {
+        TransferDirection::Outbound
+    } else {
+        TransferDirection::Inbound
+    };
+
+    let phase = if msg.state == Some(State::SentIntroduction) {
+        TransferPhase::WaitingForRemoteAccept
+    } else {
+        TransferPhase::Transferring
+    };
+
+    let pin_code = msg.meta.as_ref().and_then(|m| m.pin_code.clone());
+    let peer_name = resolve_peer_name(msg, outbound);
+
+    let req_summary = summarize_request(msg);
+    let summary = if !req_summary.is_empty() {
+        req_summary
+    } else if let Some(ctx) = outbound {
+        ctx.summary.clone()
+    } else {
+        String::new()
+    };
+
+    let ack_bytes = msg.meta.as_ref().map_or(0, |m| m.ack_bytes);
+    let total_bytes = msg.meta.as_ref().map_or(0, |m| m.total_bytes);
+
     Some(ActiveTransfer {
         id: msg.id.clone(),
-        sender_name: sender_name(msg),
-        summary: summarize_request(msg),
-        ack_bytes: meta.ack_bytes,
-        total_bytes: meta.total_bytes,
-        percent: progress_percent(meta.ack_bytes, meta.total_bytes),
+        direction,
+        phase,
+        peer_name,
+        summary,
+        pin_code,
+        ack_bytes,
+        total_bytes,
+        percent: progress_percent(ack_bytes, total_bytes),
     })
 }
 
@@ -173,14 +305,25 @@ pub fn transfer_record_from_message(
     msg: &ChannelMessage,
     download_dir: &Path,
     status: &str,
+    outbound: Option<&OutboundContext>,
 ) -> TransferRecord {
+    let direction = if msg.rtype == Some(TransferType::Outbound) || outbound.is_some() {
+        TransferDirection::Outbound
+    } else {
+        TransferDirection::Inbound
+    };
+
     let kind = msg
         .meta
         .as_ref()
         .map(|meta| {
             if let Some(files) = meta.files.as_ref() {
                 if !files.is_empty() {
-                    let paths = files.iter().map(|name| download_dir.join(name)).collect();
+                    let paths = if direction == TransferDirection::Outbound {
+                        files.iter().map(PathBuf::from).collect()
+                    } else {
+                        files.iter().map(|name| download_dir.join(name)).collect()
+                    };
                     return TransferKind::Files(paths);
                 }
             }
@@ -190,11 +333,33 @@ pub fn transfer_record_from_message(
             if let Some(desc) = meta.text_description.as_ref() {
                 return TransferKind::Text(desc.clone());
             }
+            if direction == TransferDirection::Outbound {
+                if let Some(ctx) = outbound {
+                    return ctx.kind.clone();
+                }
+            }
             TransferKind::Other
         })
-        .unwrap_or(TransferKind::Other);
+        .unwrap_or_else(|| {
+            if direction == TransferDirection::Outbound {
+                outbound
+                    .map(|ctx| ctx.kind.clone())
+                    .unwrap_or(TransferKind::Other)
+            } else {
+                TransferKind::Other
+            }
+        });
 
-    let summary = if status.eq_ignore_ascii_case("finished") {
+    let summary = if direction == TransferDirection::Outbound {
+        let req = summarize_request(msg);
+        if !req.is_empty() {
+            req
+        } else if let Some(ctx) = outbound.filter(|c| !c.summary.is_empty()) {
+            ctx.summary.clone()
+        } else {
+            summarize_completion(msg)
+        }
+    } else if status.eq_ignore_ascii_case("finished") {
         summarize_completion(msg)
     } else {
         let req = summarize_request(msg);
@@ -205,14 +370,107 @@ pub fn transfer_record_from_message(
         }
     };
 
+    let formatted_status = match msg
+        .meta
+        .as_ref()
+        .and_then(|m| m.error.as_deref())
+        .filter(|err| !err.is_empty())
+    {
+        Some(err) => format!("{status}: {err}"),
+        None => status.to_string(),
+    };
+
     TransferRecord {
         #[cfg(test)]
         id: msg.id.clone(),
-        sender_name: sender_name(msg),
+        direction,
+        peer_name: resolve_peer_name(msg, outbound),
         summary,
-        status: status.to_string(),
+        status: formatted_status,
         kind,
         timestamp: current_timestamp(),
+    }
+}
+
+pub fn peer_from_endpoint(info: &EndpointInfo) -> Option<PeerUpdate> {
+    if info.id.is_empty() {
+        return None;
+    }
+
+    if info.present == Some(true) {
+        if let (Some(ip), Some(port)) = (info.ip.as_deref(), info.port.as_deref()) {
+            let name = info
+                .name
+                .clone()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| info.id.clone());
+            return Some(PeerUpdate::Upsert(DiscoveredPeer {
+                id: info.id.clone(),
+                name,
+                addr: format!("{ip}:{port}"),
+                device_type: info.rtype.clone().unwrap_or(DeviceType::Unknown),
+                qr_match: info.qr_match == Some(true),
+            }));
+        }
+    }
+
+    Some(PeerUpdate::Remove(info.id.clone()))
+}
+
+pub fn upsert_peer(peers: &mut Vec<DiscoveredPeer>, peer: DiscoveredPeer) {
+    if let Some(existing) = peers.iter_mut().find(|p| p.id == peer.id) {
+        *existing = peer;
+    } else {
+        peers.push(peer);
+    }
+}
+
+pub fn remove_peer(peers: &mut Vec<DiscoveredPeer>, id: &str) -> bool {
+    let before = peers.len();
+    peers.retain(|p| p.id != id);
+    peers.len() != before
+}
+
+pub fn validate_send_files(paths: &[PathBuf]) -> Result<Vec<String>, String> {
+    if paths.is_empty() {
+        return Err("Select at least one file to send.".to_string());
+    }
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !path.exists() || !path.is_file() {
+            return Err(format!("File not found: {}", path.display()));
+        }
+        out.push(path.to_string_lossy().into_owned());
+    }
+    Ok(out)
+}
+
+fn dedup_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub fn collect_launch_files<I, S>(args: I) -> Vec<PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<PathBuf>,
+{
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for arg in args {
+        let path: PathBuf = arg.into();
+        if path.is_file() && seen.insert(dedup_key(&path)) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+pub fn merge_staged_files(staged: &mut Vec<PathBuf>, incoming: Vec<PathBuf>) {
+    let mut seen: HashSet<PathBuf> = staged.iter().map(|p| dedup_key(p)).collect();
+    for path in incoming {
+        if path.is_file() && seen.insert(dedup_key(&path)) {
+            staged.push(path);
+        }
     }
 }
 
@@ -241,6 +499,18 @@ pub fn current_timestamp() -> String {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rqs-lite-state-{name}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
 
     fn sample_message(id: &str, meta: Option<Value>) -> ChannelMessage {
         serde_json::from_value(json!({
@@ -249,6 +519,23 @@ mod tests {
             "action": null,
             "rtype": null,
             "state": null,
+            "meta": meta,
+        }))
+        .expect("deserialize sample ChannelMessage")
+    }
+
+    fn sample_message_full(
+        id: &str,
+        rtype: Option<&str>,
+        state: Option<&str>,
+        meta: Option<Value>,
+    ) -> ChannelMessage {
+        serde_json::from_value(json!({
+            "id": id,
+            "direction": "LibToFront",
+            "action": null,
+            "rtype": rtype,
+            "state": state,
             "meta": meta,
         }))
         .expect("deserialize sample ChannelMessage")
@@ -297,6 +584,19 @@ mod tests {
     }
 
     #[test]
+    fn display_file_name_handles_unix_and_windows_paths() {
+        assert_eq!(display_file_name(r"C:\Users\me\img.png"), "img.png");
+        assert_eq!(display_file_name("/home/me/docs/report.pdf"), "report.pdf");
+        assert_eq!(display_file_name("photo.jpg"), "photo.jpg");
+        assert_eq!(
+            display_file_name(r"\\server\share\dir\file.bin"),
+            "file.bin"
+        );
+        assert_eq!(display_file_name("/tmp/folder/"), "folder");
+        assert_eq!(display_file_name(""), "");
+    }
+
+    #[test]
     fn sender_name_uses_source_or_fallback() {
         let missing = sample_message("1", None);
         assert_eq!(sender_name(&missing), "Unknown device");
@@ -314,10 +614,13 @@ mod tests {
     }
 
     #[test]
-    fn summarize_request_covers_files_and_text() {
+    fn summarize_request_covers_files_and_text_with_basenames() {
         assert_eq!(summarize_request(&sample_message("0", None)), "");
 
-        let one_file = sample_message("1", Some(meta_with(json!({ "files": ["photo.jpg"] }))));
+        let one_file = sample_message(
+            "1",
+            Some(meta_with(json!({ "files": [r"C:\Users\me\photo.jpg"] }))),
+        );
         assert_eq!(summarize_request(&one_file), "photo.jpg");
 
         let many_files =
@@ -332,12 +635,18 @@ mod tests {
     }
 
     #[test]
-    fn summarize_completion_truncates_long_text() {
+    fn summarize_completion_truncates_long_text_and_strips_paths() {
         let long_text = "a".repeat(TEXT_PREVIEW_CHARS + 10);
         let msg = sample_message("1", Some(meta_with(json!({ "text_payload": long_text }))));
         let summary = summarize_completion(&msg);
         assert_eq!(summary.chars().count(), TEXT_PREVIEW_CHARS + 3);
         assert!(summary.ends_with("..."));
+
+        let one = sample_message(
+            "1b",
+            Some(meta_with(json!({ "files": ["/tmp/export/archive.zip"] }))),
+        );
+        assert_eq!(summarize_completion(&one), "archive.zip");
 
         let many = sample_message("2", Some(meta_with(json!({ "files": ["a", "b", "c"] }))));
         assert_eq!(summarize_completion(&many), "3 files saved");
@@ -348,8 +657,8 @@ mod tests {
     }
 
     #[test]
-    fn active_transfer_from_message_builds_progress() {
-        assert!(active_transfer_from_message(&sample_message("0", None)).is_none());
+    fn active_transfer_from_message_builds_inbound_and_outbound_progress() {
+        assert!(active_transfer_from_message(&sample_message("0", None), None).is_none());
 
         let msg = sample_message(
             "tx-1",
@@ -363,24 +672,63 @@ mod tests {
                 "total_bytes": 100
             }))),
         );
-        let active = active_transfer_from_message(&msg).expect("active transfer");
+        let active = active_transfer_from_message(&msg, None).expect("active transfer");
         assert_eq!(active.id, "tx-1");
-        assert_eq!(active.sender_name, "Laptop");
+        assert_eq!(active.direction, TransferDirection::Inbound);
+        assert_eq!(active.phase, TransferPhase::Transferring);
+        assert_eq!(active.peer_name, "Laptop");
         assert_eq!(active.summary, "archive.zip");
+        assert_eq!(active.pin_code, None);
         assert_eq!(active.ack_bytes, 25);
         assert_eq!(active.total_bytes, 100);
         assert_eq!(active.percent, 25);
+
+        // Outbound waiting for remote accept with PIN and fallback summary/peer_name
+        let ctx = OutboundContext {
+            target_name: "Pixel 9".to_string(),
+            summary: "hello from pc".to_string(),
+            kind: TransferKind::Text("hello from pc".to_string()),
+        };
+        let intro_msg = sample_message_full(
+            "peer-1",
+            Some("Outbound"),
+            Some("SentIntroduction"),
+            Some(meta_with(json!({
+                "source": {
+                    "name": "",
+                    "device_type": "Unknown"
+                },
+                "pin_code": "4829",
+                "ack_bytes": 0,
+                "total_bytes": 13
+            }))),
+        );
+        let ob_active = active_transfer_from_message(&intro_msg, Some(&ctx)).expect("outbound");
+        assert_eq!(ob_active.direction, TransferDirection::Outbound);
+        assert_eq!(ob_active.phase, TransferPhase::WaitingForRemoteAccept);
+        assert_eq!(ob_active.peer_name, "Pixel 9");
+        assert_eq!(ob_active.summary, "hello from pc");
+        assert_eq!(ob_active.pin_code.as_deref(), Some("4829"));
+        assert_eq!(ob_active.total_bytes, 13);
+
+        // Outbound early message with meta == None still produces ActiveTransfer from context
+        let bare = sample_message("peer-1", None);
+        let bare_active = active_transfer_from_message(&bare, Some(&ctx)).expect("bare outbound");
+        assert_eq!(bare_active.direction, TransferDirection::Outbound);
+        assert_eq!(bare_active.peer_name, "Pixel 9");
+        assert_eq!(bare_active.summary, "hello from pc");
     }
 
     #[test]
-    fn transfer_record_from_message_resolves_kind() {
+    fn transfer_record_from_message_resolves_inbound_and_outbound() {
         let dl = Path::new("downloads");
 
         let files_msg = sample_message(
             "f1",
             Some(meta_with(json!({ "files": ["one.png", "two.png"] }))),
         );
-        let rec = transfer_record_from_message(&files_msg, dl, "Finished");
+        let rec = transfer_record_from_message(&files_msg, dl, "Finished", None);
+        assert_eq!(rec.direction, TransferDirection::Inbound);
         assert_eq!(
             rec.kind,
             TransferKind::Files(vec![dl.join("one.png"), dl.join("two.png")])
@@ -388,19 +736,208 @@ mod tests {
         assert_eq!(rec.summary, "2 files saved");
         assert_eq!(rec.status, "Finished");
 
-        let cancelled = transfer_record_from_message(&files_msg, dl, "Cancelled");
+        let cancelled = transfer_record_from_message(&files_msg, dl, "Cancelled", None);
         assert_eq!(cancelled.summary, "2 files");
 
         let text_msg = sample_message(
             "t1",
             Some(meta_with(json!({ "text_payload": "hello world" }))),
         );
-        let text_rec = transfer_record_from_message(&text_msg, dl, "Finished");
+        let text_rec = transfer_record_from_message(&text_msg, dl, "Finished", None);
         assert_eq!(text_rec.kind, TransferKind::Text("hello world".to_string()));
         assert_eq!(text_rec.summary, "hello world");
 
-        let other_rec = transfer_record_from_message(&sample_message("o1", None), dl, "Failed");
+        let other_rec =
+            transfer_record_from_message(&sample_message("o1", None), dl, "Failed", None);
         assert_eq!(other_rec.kind, TransferKind::Other);
+
+        // Outbound files do NOT prepend download_dir and preserve original paths
+        let ob_files_msg = sample_message_full(
+            "ob1",
+            Some("Outbound"),
+            Some("Finished"),
+            Some(meta_with(json!({
+                "source": { "name": "Pixel 9", "device_type": "Phone" },
+                "files": [r"C:\Users\me\one.png", r"C:\Users\me\two.png"]
+            }))),
+        );
+        let ob_rec = transfer_record_from_message(&ob_files_msg, dl, "Finished", None);
+        assert_eq!(ob_rec.direction, TransferDirection::Outbound);
+        assert_eq!(ob_rec.peer_name, "Pixel 9");
+        assert_eq!(
+            ob_rec.kind,
+            TransferKind::Files(vec![
+                PathBuf::from(r"C:\Users\me\one.png"),
+                PathBuf::from(r"C:\Users\me\two.png"),
+            ])
+        );
+        assert_eq!(ob_rec.summary, "2 files");
+
+        // Outbound failure with meta.error and Disconnected (meta: None) uses OutboundContext
+        let ob_ctx = OutboundContext {
+            target_name: "Pixel 9".to_string(),
+            summary: "Secret message".to_string(),
+            kind: TransferKind::Text("Secret message".to_string()),
+        };
+        let ob_err_msg = sample_message_full(
+            "ob2",
+            Some("Outbound"),
+            Some("Disconnected"),
+            Some(meta_with(json!({
+                "error": "Connection reset by peer"
+            }))),
+        );
+        let ob_err_rec =
+            transfer_record_from_message(&ob_err_msg, dl, "Disconnected", Some(&ob_ctx));
+        assert_eq!(ob_err_rec.direction, TransferDirection::Outbound);
+        assert_eq!(ob_err_rec.peer_name, "Pixel 9");
+        assert_eq!(ob_err_rec.summary, "Secret message");
+        assert_eq!(
+            ob_err_rec.kind,
+            TransferKind::Text("Secret message".to_string())
+        );
+        assert_eq!(ob_err_rec.status, "Disconnected: Connection reset by peer");
+
+        let ob_bare_disc = sample_message("ob3", None);
+        let ob_bare_rec =
+            transfer_record_from_message(&ob_bare_disc, dl, "Disconnected", Some(&ob_ctx));
+        assert_eq!(ob_bare_rec.direction, TransferDirection::Outbound);
+        assert_eq!(ob_bare_rec.peer_name, "Pixel 9");
+        assert_eq!(ob_bare_rec.summary, "Secret message");
+        assert_eq!(
+            ob_bare_rec.kind,
+            TransferKind::Text("Secret message".to_string())
+        );
+        assert_eq!(ob_bare_rec.status, "Disconnected");
+    }
+
+    #[test]
+    fn peer_from_endpoint_maps_upsert_remove_and_empty() {
+        let up = EndpointInfo {
+            fullname: "svc".to_string(),
+            id: "192.168.1.50:5555".to_string(),
+            name: Some("Pixel 9".to_string()),
+            ip: Some("192.168.1.50".to_string()),
+            port: Some("5555".to_string()),
+            rtype: Some(DeviceType::Phone),
+            present: Some(true),
+            qr_match: Some(true),
+        };
+        assert_eq!(
+            peer_from_endpoint(&up),
+            Some(PeerUpdate::Upsert(DiscoveredPeer {
+                id: "192.168.1.50:5555".to_string(),
+                name: "Pixel 9".to_string(),
+                addr: "192.168.1.50:5555".to_string(),
+                device_type: DeviceType::Phone,
+                qr_match: true,
+            }))
+        );
+
+        let missing_name = EndpointInfo {
+            id: "peer-abc".to_string(),
+            name: None,
+            ip: Some("[fe80::1]".to_string()),
+            port: Some("9000".to_string()),
+            rtype: None,
+            present: Some(true),
+            qr_match: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            peer_from_endpoint(&missing_name),
+            Some(PeerUpdate::Upsert(DiscoveredPeer {
+                id: "peer-abc".to_string(),
+                name: "peer-abc".to_string(),
+                addr: "[fe80::1]:9000".to_string(),
+                device_type: DeviceType::Unknown,
+                qr_match: false,
+            }))
+        );
+
+        let gone = EndpointInfo {
+            id: "peer-abc".to_string(),
+            present: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            peer_from_endpoint(&gone),
+            Some(PeerUpdate::Remove("peer-abc".to_string()))
+        );
+
+        let empty = EndpointInfo::default();
+        assert_eq!(peer_from_endpoint(&empty), None);
+    }
+
+    #[test]
+    fn upsert_and_remove_peer_maintain_list() {
+        let mut peers = Vec::new();
+        let p1 = DiscoveredPeer {
+            id: "p1".to_string(),
+            name: "Phone".to_string(),
+            addr: "10.0.0.2:1234".to_string(),
+            device_type: DeviceType::Phone,
+            qr_match: false,
+        };
+        upsert_peer(&mut peers, p1.clone());
+        assert_eq!(peers.len(), 1);
+
+        let p1_updated = DiscoveredPeer {
+            name: "Phone Updated".to_string(),
+            qr_match: true,
+            ..p1
+        };
+        upsert_peer(&mut peers, p1_updated.clone());
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0], p1_updated);
+
+        let p2 = DiscoveredPeer {
+            id: "p2".to_string(),
+            name: "Tablet".to_string(),
+            addr: "10.0.0.3:1234".to_string(),
+            device_type: DeviceType::Tablet,
+            qr_match: false,
+        };
+        upsert_peer(&mut peers, p2);
+        assert_eq!(peers.len(), 2);
+
+        assert!(remove_peer(&mut peers, "p1"));
+        assert!(!remove_peer(&mut peers, "p1"));
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].id, "p2");
+    }
+
+    #[test]
+    fn validate_launch_and_merge_staged_files() {
+        let dir = temp_dir("files");
+        let f1 = dir.join("one.txt");
+        let f2 = dir.join("two.txt");
+        let missing = dir.join("missing.txt");
+        let sub = dir.join("subdir");
+        fs::write(&f1, b"1").unwrap();
+        fs::write(&f2, b"2").unwrap();
+        fs::create_dir_all(&sub).unwrap();
+
+        assert!(validate_send_files(&[]).is_err());
+        assert!(validate_send_files(std::slice::from_ref(&missing)).is_err());
+        assert!(validate_send_files(std::slice::from_ref(&sub)).is_err());
+        let ok = validate_send_files(&[f1.clone(), f2.clone()]).expect("valid files");
+        assert_eq!(ok.len(), 2);
+
+        let collected = collect_launch_files([
+            f1.as_os_str(),
+            missing.as_os_str(),
+            sub.as_os_str(),
+            f1.as_os_str(),
+            f2.as_os_str(),
+        ]);
+        assert_eq!(collected, vec![f1.clone(), f2.clone()]);
+
+        let mut staged = vec![f1.clone()];
+        merge_staged_files(&mut staged, vec![f1.clone(), missing, sub, f2.clone()]);
+        assert_eq!(staged, vec![f1, f2]);
+
+        fs::remove_dir_all(&dir).expect("clean up temp dir");
     }
 
     #[test]
@@ -411,7 +948,8 @@ mod tests {
                 &mut history,
                 TransferRecord {
                     id: format!("{i}"),
-                    sender_name: "Peer".to_string(),
+                    direction: TransferDirection::Inbound,
+                    peer_name: "Peer".to_string(),
                     summary: "File".to_string(),
                     status: "Finished".to_string(),
                     kind: TransferKind::Other,
@@ -427,7 +965,8 @@ mod tests {
             &mut history,
             TransferRecord {
                 id: "9".to_string(),
-                sender_name: "Peer".to_string(),
+                direction: TransferDirection::Outbound,
+                peer_name: "Peer".to_string(),
                 summary: "File".to_string(),
                 status: "Finished".to_string(),
                 kind: TransferKind::Other,

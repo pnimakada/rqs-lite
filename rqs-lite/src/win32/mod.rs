@@ -7,10 +7,16 @@ mod main_window;
 #[cfg(target_os = "windows")]
 mod popup;
 #[cfg(target_os = "windows")]
+mod qr_window;
+#[cfg(target_os = "windows")]
+pub mod shell_menu;
+#[cfg(target_os = "windows")]
 mod tray;
 
 #[cfg(target_os = "windows")]
 pub use main_window::{run_ui_loop, SingleInstanceGuard, UiHandle};
+#[cfg(target_os = "windows")]
+pub(crate) use qr_window::QrWindow;
 
 #[cfg(target_os = "windows")]
 pub(crate) mod common {
@@ -28,8 +34,10 @@ pub(crate) mod common {
     };
 
     pub const MAIN_WINDOW_CLASS: &str = "RQuickShareLiteMainWindow";
-    pub const MAIN_WINDOW_TITLE: &str = "RQuickShare Lite";
+    pub const MAIN_WINDOW_TITLE: &str = "rqs-lite";
     pub const POPUP_WINDOW_CLASS: &str = "RQuickShareLiteConsentPopup";
+    pub const QR_WINDOW_CLASS: &str = "RqsLiteQrWindow";
+    pub const COPYDATA_TAG_FILES: usize = 0x5251_5346;
 
     pub const WM_APP_UI_EVENT: u32 = WM_APP + 1;
     pub const WM_APP_TRAY_EVENT: u32 = WM_APP + 2;
@@ -38,6 +46,7 @@ pub(crate) mod common {
     // Win32 static control styles (defined in Win32_System_SystemServices,
     // which is not enabled as a separate windows crate feature).
     pub const SS_LEFT: u32 = 0x0;
+    pub const SS_CENTER: u32 = 0x1;
     pub const SS_NOPREFIX: u32 = 0x80;
     pub const SS_ENDELLIPSIS: u32 = 0x4000;
 
@@ -142,6 +151,15 @@ pub(crate) mod common {
             rqs_lib::Visibility::Visible => "Always visible",
             rqs_lib::Visibility::Temporarily => "Temporarily visible",
             rqs_lib::Visibility::Invisible => "Hidden",
+        }
+    }
+
+    pub fn device_type_label(dt: rqs_lib::DeviceType) -> &'static str {
+        match dt {
+            rqs_lib::DeviceType::Phone => "Phone",
+            rqs_lib::DeviceType::Tablet => "Tablet",
+            rqs_lib::DeviceType::Laptop => "Laptop",
+            rqs_lib::DeviceType::Unknown => "Device",
         }
     }
 }

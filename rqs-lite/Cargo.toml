@@ -23,6 +23,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 png = "0.18"
+qrcodegen = "1.8"
 tauri-winrt-notification = "0.8"
 tray-icon = "0.25"
 windows = { version = "0.62", features = [
@@ -40,3 +41,6 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

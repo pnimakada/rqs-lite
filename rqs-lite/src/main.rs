@@ -9,6 +9,7 @@ mod state;
 #[cfg(target_os = "windows")]
 mod win32;
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
@@ -17,9 +18,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use rqs_lib::channel::{
-    subscribe_progress, ChannelAction, ChannelDirection, ChannelMessage, ProgressGate, TransferType,
+    subscribe_progress, ChannelAction, ChannelDirection, ChannelMessage, ProgressGate,
 };
-use rqs_lib::{State, Visibility, RQS};
+use rqs_lib::{EndpointInfo, OutboundPayload, SendInfo, State, Visibility, RQS};
 use tokio::sync::{broadcast, mpsc};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::EnvFilter;
@@ -28,8 +29,10 @@ use crate::config::{config_path, log_path, portable_base_dir, AppConfig};
 #[cfg(target_os = "windows")]
 use crate::state::UiSnapshot;
 use crate::state::{
-    active_transfer_from_message, sender_name, summarize_completion, summarize_request,
-    transfer_record_from_message, PendingRequest, ServiceCommand, UiEvent,
+    active_transfer_from_message, collect_launch_files, display_file_name, peer_from_endpoint,
+    sender_name, summarize_completion, summarize_request, text_preview,
+    transfer_record_from_message, validate_send_files, ActiveTransfer, OutboundContext, PeerUpdate,
+    PendingRequest, ServiceCommand, TransferDirection, TransferKind, TransferPhase, UiEvent,
 };
 
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
@@ -103,19 +106,17 @@ fn emit_ui(
         handle.post(event);
     }
     #[cfg(not(target_os = "windows"))]
-    if let UiEvent::ToastComplete {
-        sender_name,
-        detail,
-    } = event
-    {
-        notify::show_transfer_complete(&sender_name, &detail);
+    if let UiEvent::ToastComplete { title, detail } = event {
+        log::info!("{title}: {detail}");
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_service_loop(
     rqs: &mut RQS,
     mut event_rx: broadcast::Receiver<ChannelMessage>,
     message_sender: broadcast::Sender<ChannelMessage>,
+    send_tx: mpsc::Sender<SendInfo>,
     mut cmd_rx: mpsc::UnboundedReceiver<ServiceCommand>,
     auto_accept: Arc<AtomicBool>,
     download_dir: Arc<Mutex<std::path::PathBuf>>,
@@ -124,6 +125,8 @@ async fn run_service_loop(
 ) {
     let mut progress_rx = subscribe_progress();
     let mut gate = ProgressGate::default();
+    let (discovery_tx, mut discovery_rx) = broadcast::channel::<EndpointInfo>(32);
+    let mut outbound_contexts: HashMap<String, OutboundContext> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -156,6 +159,210 @@ async fn run_service_loop(
                         log::info!("Re-announcing on local network");
                         rqs.reannounce();
                     }
+                    ServiceCommand::StartDiscovery => {
+                        log::info!("Starting LAN peer discovery");
+                        rqs.stop_discovery();
+                        match rqs.discovery(discovery_tx.clone()) {
+                            Ok(()) => emit_ui(
+                                &ui_tx,
+                                UiEvent::DiscoveryStateChanged {
+                                    active: true,
+                                    qr_url: None,
+                                },
+                            ),
+                            Err(e) => {
+                                log::warn!("Could not start discovery: {e}");
+                                emit_ui(
+                                    &ui_tx,
+                                    UiEvent::DiscoveryStateChanged {
+                                        active: false,
+                                        qr_url: None,
+                                    },
+                                );
+                                emit_ui(
+                                    &ui_tx,
+                                    UiEvent::SendError(format!("Could not start discovery: {e}")),
+                                );
+                            }
+                        }
+                    }
+                    ServiceCommand::StartQrDiscovery => {
+                        log::info!("Starting QR peer discovery");
+                        rqs.stop_discovery();
+                        match rqs.discovery_with_qr(discovery_tx.clone()) {
+                            Ok(url) => emit_ui(
+                                &ui_tx,
+                                UiEvent::DiscoveryStateChanged {
+                                    active: true,
+                                    qr_url: Some(url),
+                                },
+                            ),
+                            Err(e) => {
+                                log::warn!("Could not start QR discovery: {e}");
+                                emit_ui(
+                                    &ui_tx,
+                                    UiEvent::DiscoveryStateChanged {
+                                        active: false,
+                                        qr_url: None,
+                                    },
+                                );
+                                emit_ui(
+                                    &ui_tx,
+                                    UiEvent::SendError(format!(
+                                        "Could not start QR discovery: {e}"
+                                    )),
+                                );
+                            }
+                        }
+                    }
+                    ServiceCommand::StopDiscovery => {
+                        log::info!("Stopping peer discovery");
+                        rqs.stop_discovery();
+                        emit_ui(
+                            &ui_tx,
+                            UiEvent::DiscoveryStateChanged {
+                                active: false,
+                                qr_url: None,
+                            },
+                        );
+                    }
+                    ServiceCommand::SendFiles { peer, files } => {
+                        if outbound_contexts.contains_key(&peer.id) {
+                            emit_ui(
+                                &ui_tx,
+                                UiEvent::SendError(format!(
+                                    "Transfer already in progress to {}",
+                                    peer.name
+                                )),
+                            );
+                            continue;
+                        }
+                        let file_strings = match validate_send_files(&files) {
+                            Ok(paths) => paths,
+                            Err(err) => {
+                                log::warn!("Cannot send files to {}: {err}", peer.name);
+                                emit_ui(&ui_tx, UiEvent::SendError(err));
+                                continue;
+                            }
+                        };
+                        let summary = if file_strings.len() == 1 {
+                            display_file_name(&file_strings[0])
+                        } else {
+                            format!("{} files", file_strings.len())
+                        };
+                        let ctx = OutboundContext {
+                            target_name: peer.name.clone(),
+                            summary: summary.clone(),
+                            kind: TransferKind::Files(files),
+                        };
+
+                        rqs.stop_discovery();
+                        emit_ui(
+                            &ui_tx,
+                            UiEvent::DiscoveryStateChanged {
+                                active: false,
+                                qr_url: None,
+                            },
+                        );
+
+                        outbound_contexts.insert(peer.id.clone(), ctx);
+                        let send_info = SendInfo {
+                            id: peer.id.clone(),
+                            name: peer.name.clone(),
+                            addr: peer.addr,
+                            ob: OutboundPayload::Files(file_strings),
+                        };
+                        if let Err(e) = send_tx.send(send_info).await {
+                            outbound_contexts.remove(&peer.id);
+                            log::error!("Failed to queue outbound send to {}: {e}", peer.name);
+                            emit_ui(
+                                &ui_tx,
+                                UiEvent::SendError(format!("Could not start send: {e}")),
+                            );
+                        } else {
+                            log::info!("Queued outbound files ({summary}) to {}", peer.name);
+                            emit_ui(
+                                &ui_tx,
+                                UiEvent::TransferProgress(Some(ActiveTransfer {
+                                    id: peer.id,
+                                    direction: TransferDirection::Outbound,
+                                    phase: TransferPhase::WaitingForRemoteAccept,
+                                    peer_name: peer.name,
+                                    summary,
+                                    pin_code: None,
+                                    ack_bytes: 0,
+                                    total_bytes: 0,
+                                    percent: 0,
+                                })),
+                            );
+                        }
+                    }
+                    ServiceCommand::SendText { peer, text } => {
+                        if outbound_contexts.contains_key(&peer.id) {
+                            emit_ui(
+                                &ui_tx,
+                                UiEvent::SendError(format!(
+                                    "Transfer already in progress to {}",
+                                    peer.name
+                                )),
+                            );
+                            continue;
+                        }
+                        if text.trim().is_empty() {
+                            emit_ui(
+                                &ui_tx,
+                                UiEvent::SendError("Enter text to send.".to_string()),
+                            );
+                            continue;
+                        }
+                        let summary = text_preview(&text);
+                        let ctx = OutboundContext {
+                            target_name: peer.name.clone(),
+                            summary: summary.clone(),
+                            kind: TransferKind::Text(text.clone()),
+                        };
+
+                        rqs.stop_discovery();
+                        emit_ui(
+                            &ui_tx,
+                            UiEvent::DiscoveryStateChanged {
+                                active: false,
+                                qr_url: None,
+                            },
+                        );
+
+                        outbound_contexts.insert(peer.id.clone(), ctx);
+                        let send_info = SendInfo {
+                            id: peer.id.clone(),
+                            name: peer.name.clone(),
+                            addr: peer.addr,
+                            ob: OutboundPayload::Text(text),
+                        };
+                        if let Err(e) = send_tx.send(send_info).await {
+                            outbound_contexts.remove(&peer.id);
+                            log::error!("Failed to queue outbound text to {}: {e}", peer.name);
+                            emit_ui(
+                                &ui_tx,
+                                UiEvent::SendError(format!("Could not start send: {e}")),
+                            );
+                        } else {
+                            log::info!("Queued outbound text to {}", peer.name);
+                            emit_ui(
+                                &ui_tx,
+                                UiEvent::TransferProgress(Some(ActiveTransfer {
+                                    id: peer.id,
+                                    direction: TransferDirection::Outbound,
+                                    phase: TransferPhase::WaitingForRemoteAccept,
+                                    peer_name: peer.name,
+                                    summary,
+                                    pin_code: None,
+                                    ack_bytes: 0,
+                                    total_bytes: 0,
+                                    percent: 0,
+                                })),
+                            );
+                        }
+                    }
                     ServiceCommand::RespondTransfer { id, action } => {
                         log::info!("Responding to transfer {id}: {action:?}");
                         if let Err(e) = message_sender.send(ChannelMessage {
@@ -184,13 +391,31 @@ async fn run_service_loop(
                     }
                 }
             }
+            peer_evt = discovery_rx.recv() => {
+                match peer_evt {
+                    Ok(info) => match peer_from_endpoint(&info) {
+                        Some(PeerUpdate::Upsert(peer)) => {
+                            emit_ui(&ui_tx, UiEvent::PeerDiscovered(peer));
+                        }
+                        Some(PeerUpdate::Remove(id)) => {
+                            emit_ui(&ui_tx, UiEvent::PeerRemoved { id });
+                        }
+                        None => {}
+                    },
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        log::warn!("Skipped {skipped} peer discovery events");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {}
+                }
+            }
             changed = progress_rx.changed() => {
                 if changed.is_err() {
                     continue;
                 }
                 let fresh = gate.fresh(&progress_rx.borrow_and_update());
                 for msg in fresh {
-                    if let Some(active) = active_transfer_from_message(&msg) {
+                    let outbound = outbound_contexts.get(&msg.id);
+                    if let Some(active) = active_transfer_from_message(&msg, outbound) {
                         emit_ui(&ui_tx, UiEvent::TransferProgress(Some(active)));
                     }
                 }
@@ -239,32 +464,61 @@ async fn run_service_loop(
                             );
                         }
                     }
+                    Some(State::SentIntroduction) => {
+                        let outbound = outbound_contexts.get(&msg.id);
+                        if let Some(active) = active_transfer_from_message(&msg, outbound) {
+                            emit_ui(&ui_tx, UiEvent::TransferProgress(Some(active)));
+                        }
+                    }
                     Some(State::ReceivingFiles) | Some(State::SendingFiles) => {
                         emit_ui(&ui_tx, UiEvent::DismissConsent { id: msg.id.clone() });
-                        if let Some(active) = active_transfer_from_message(&msg) {
+                        let outbound = outbound_contexts.get(&msg.id);
+                        if let Some(active) = active_transfer_from_message(&msg, outbound) {
                             emit_ui(&ui_tx, UiEvent::TransferProgress(Some(active)));
                         }
                     }
                     Some(State::Finished) => {
                         emit_ui(&ui_tx, UiEvent::DismissConsent { id: msg.id.clone() });
                         emit_ui(&ui_tx, UiEvent::TransferProgress(None));
+                        let outbound = outbound_contexts.remove(&msg.id);
                         let dir = download_dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        let record = transfer_record_from_message(&msg, &dir, "Finished");
-                        let name = record.sender_name.clone();
-                        let detail = summarize_completion(&msg);
+                        let record =
+                            transfer_record_from_message(&msg, &dir, "Finished", outbound.as_ref());
+                        let name = record.peer_name.clone();
+                        let direction = record.direction;
+                        let detail = if direction == TransferDirection::Outbound {
+                            record.summary.clone()
+                        } else {
+                            summarize_completion(&msg)
+                        };
                         emit_ui(&ui_tx, UiEvent::TransferFinished(record));
-                        if msg.rtype == Some(TransferType::Inbound) {
-                            log::info!("Inbound transfer {} finished from {name}: {detail}", msg.id);
-                            #[cfg(target_os = "windows")]
-                            notify::show_transfer_complete(&name, &detail);
-                            #[cfg(not(target_os = "windows"))]
-                            emit_ui(
-                                &ui_tx,
-                                UiEvent::ToastComplete {
-                                    sender_name: name,
-                                    detail,
-                                },
-                            );
+                        match direction {
+                            TransferDirection::Inbound => {
+                                log::info!("Inbound transfer {} finished from {name}: {detail}", msg.id);
+                                #[cfg(target_os = "windows")]
+                                notify::show_transfer_complete(&name, &detail);
+                                #[cfg(not(target_os = "windows"))]
+                                emit_ui(
+                                    &ui_tx,
+                                    UiEvent::ToastComplete {
+                                        title: format!("Received from {name}"),
+                                        detail,
+                                    },
+                                );
+                            }
+                            TransferDirection::Outbound => {
+                                log::info!("Outbound transfer {} finished to {name}: {detail}", msg.id);
+                                #[cfg(target_os = "windows")]
+                                notify::show_send_complete(&name, &detail);
+                                #[cfg(not(target_os = "windows"))]
+                                emit_ui(
+                                    &ui_tx,
+                                    UiEvent::ToastComplete {
+                                        title: format!("Sent to {name}"),
+                                        detail,
+                                    },
+                                );
+                            }
                         }
                     }
                     Some(State::Rejected) | Some(State::Cancelled) | Some(State::Disconnected) => {
@@ -275,9 +529,11 @@ async fn run_service_loop(
                         };
                         emit_ui(&ui_tx, UiEvent::DismissConsent { id: msg.id.clone() });
                         emit_ui(&ui_tx, UiEvent::TransferProgress(None));
+                        let outbound = outbound_contexts.remove(&msg.id);
                         let dir = download_dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        let record = transfer_record_from_message(&msg, &dir, status);
-                        log::info!("Transfer {} ended with status {status}", msg.id);
+                        let record =
+                            transfer_record_from_message(&msg, &dir, status, outbound.as_ref());
+                        log::info!("Transfer {} ended with status {}", msg.id, record.status);
                         emit_ui(&ui_tx, UiEvent::TransferFinished(record));
                     }
                     _ => {}
@@ -288,10 +544,13 @@ async fn run_service_loop(
 }
 
 fn main() -> Result<()> {
+    let launch_files = collect_launch_files(std::env::args_os().skip(1));
+
     // Enforce a single running instance on Windows so double-clicking the exe
-    // focuses the existing window instead of advertising duplicate devices.
+    // or invoking Explorer "Send with rqs-lite" focuses/forwards to the existing
+    // window instead of advertising duplicate devices.
     #[cfg(target_os = "windows")]
-    let _instance_guard = match win32::SingleInstanceGuard::acquire() {
+    let _instance_guard = match win32::SingleInstanceGuard::acquire(&launch_files) {
         Some(guard) => guard,
         None => return Ok(()),
     };
@@ -301,6 +560,15 @@ fn main() -> Result<()> {
     let log_file = log_path(&base_dir);
     let mut cfg = AppConfig::load(&cfg_path);
     init_logging(&log_file, cfg.log_level.as_deref());
+
+    if !launch_files.is_empty() {
+        log::info!("Staged {} launch file(s)", launch_files.len());
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Err(e) = win32::shell_menu::set_enabled(cfg.shell_context_menu) {
+        log::warn!("Could not update Explorer context menu: {e}");
+    }
 
     let startup_vis = cfg.startup_visibility();
     if startup_vis != cfg.visibility {
@@ -350,16 +618,20 @@ fn main() -> Result<()> {
     let download_dir_for_loop = Arc::clone(&download_dir_shared);
 
     let service_handle = rt.spawn(async move {
-        if let Err(e) = rqs.run().await {
-            log::error!("RQS failed to start: {e}");
-            return;
-        }
+        let (send_tx, _ble_rx) = match rqs.run().await {
+            Ok(c) => c,
+            Err(e) => {
+                log::error!("RQS failed to start: {e}");
+                return;
+            }
+        };
         log::info!("RQS service started successfully");
 
         run_service_loop(
             &mut rqs,
             event_rx,
             message_sender,
+            send_tx,
             cmd_rx,
             auto_accept_for_loop,
             download_dir_for_loop,
@@ -380,6 +652,7 @@ fn main() -> Result<()> {
             log_file,
             active_transfer: None,
             history: Vec::new(),
+            launch_files,
         };
         let ui_tx_setter = Arc::clone(&ui_tx);
         if let Err(e) = win32::run_ui_loop(snapshot, base_dir, cfg_path, cmd_tx.clone(), move |h| {

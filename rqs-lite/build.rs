@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
+    println!("cargo:rerun-if-changed=assets/icon.ico");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
@@ -15,5 +16,18 @@ fn main() {
             "cargo:rustc-link-arg=/MANIFESTINPUT:{}",
             manifest_path.display()
         );
+    }
+
+    #[cfg(windows)]
+    {
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon_with_id("assets/icon.ico", "1");
+        res.set("ProductName", "rqs-lite");
+        res.set(
+            "FileDescription",
+            "Unofficial portable Windows Quick Share tray app (LAN)",
+        );
+        res.compile()
+            .expect("failed to compile Windows icon resource");
     }
 }

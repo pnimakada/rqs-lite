@@ -13,6 +13,7 @@ use super::common::WM_APP_TRAY_EVENT;
 #[derive(Debug, Clone)]
 pub enum TrayAction {
     OpenWindow,
+    SendFiles,
     SetVisibility(Visibility),
     ToggleAutoAccept,
     OpenDownloads,
@@ -50,7 +51,8 @@ impl TrayController {
         initial_visibility: Visibility,
         initial_auto_accept: bool,
     ) -> Result<Self> {
-        let open_item = MenuItem::with_id("open", "Open RQuickShare Lite", true, None);
+        let open_item = MenuItem::with_id("open", "Open rqs-lite", true, None);
+        let send_files_item = MenuItem::with_id("send_files", "Send Files...", true, None);
         let vis_visible = CheckMenuItem::with_id(
             "vis_visible",
             "Always visible",
@@ -91,6 +93,7 @@ impl TrayController {
 
         let menu = Menu::new();
         menu.append(&open_item)?;
+        menu.append(&send_files_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&visibility_menu)?;
         menu.append(&auto_accept)?;
@@ -105,7 +108,7 @@ impl TrayController {
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .with_menu_on_right_click(true)
-            .with_tooltip("RQuickShare Lite")
+            .with_tooltip("rqs-lite")
             .with_icon(icon)
             .build()
             .context("building system tray icon")?;
@@ -117,6 +120,7 @@ impl TrayController {
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             let action = match event.id.0.as_str() {
                 "open" => Some(TrayAction::OpenWindow),
+                "send_files" => Some(TrayAction::SendFiles),
                 "vis_visible" => Some(TrayAction::SetVisibility(Visibility::Visible)),
                 "vis_temp" => Some(TrayAction::SetVisibility(Visibility::Temporarily)),
                 "vis_hidden" => Some(TrayAction::SetVisibility(Visibility::Invisible)),
