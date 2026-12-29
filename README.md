@@ -1,8 +1,10 @@
 # rqs-lite
 
-Lightweight, portable Windows Quick Share receiver with a native system-tray UI — no Tauri, no WebView2, no installer.
+> **Unofficial project:** `rqs-lite` is **not** made, endorsed, or supported by [`asulwer/rquickshare`](https://github.com/asulwer/rquickshare). Please report bugs or issues [**here**](https://github.com/pnimakada/rqs-lite/issues), not to the upstream repository.
 
-Built on [`rqs_lib`](core_lib) from [asulwer/rquickshare](https://github.com/asulwer/rquickshare).
+Lightweight, portable Windows Quick Share **receive-only** tray app with a native Win32 UI — no Tauri, no WebView2, no installer.
+
+It uses [`rqs_lib`](core_lib) from [asulwer/rquickshare](https://github.com/asulwer/rquickshare) with Bluetooth and hotspot transfers **disabled**, so it only receives over your local Wi-Fi/LAN network (both devices must be on the same network).
 
 ## Download
 
@@ -14,7 +16,7 @@ Get the latest portable executable from [**Releases**](https://github.com/pnimak
 
 - **Portable**: `config.json`, `rqs-lite.log`, and `downloads/` stay right next to `rqs-lite.exe`.
 - **Native Windows UI & Tray**: Fast, tiny Win32 window (Segoe UI, DPI-aware) with live transfer progress, recent transfers history, **Open File**, **Show Folder**, and **Copy Text** actions.
-- **Reliable Accept / Decline Popup**: Always-on-top native confirmation window showing sender, file summary, and PIN code (no broken Windows toast callbacks).
+- **Reliable Accept / Decline Popup**: Always-on-top native confirmation window showing sender, file summary, and PIN code.
 - **Full Settings**:
   - Custom device name
   - Visibility: Always visible / Temporarily visible / Hidden
@@ -23,7 +25,12 @@ Get the latest portable executable from [**Releases**](https://github.com/pnimak
   - Optional fixed TCP port
   - Run at Windows startup, start minimized to tray, close button hides to tray
   - Built-in log viewer button (`rqs-lite.log`)
-- **Single-Instance & Clean Discovery**: Prevents duplicate running copies and advertises cleanly over LAN mDNS without duplicate BLE entries.
+- **Single-Instance & Clean LAN Discovery**: Prevents duplicate running copies and advertises cleanly over LAN mDNS (Bluetooth/hotspot disabled).
+
+## Limitations
+
+- **Receive-only**: Sending files from PC to phone is not included.
+- **Same network required**: Bluetooth and hotspot transfers are turned off; both devices must be connected to the same Wi-Fi/LAN.
 
 ## Usage
 
@@ -37,6 +44,6 @@ Get the latest portable executable from [**Releases**](https://github.com/pnimak
 - If a transfer doesn't arrive, click **Open Log File** in the window (or check `rqs-lite.log` next to `rqs-lite.exe`).
 - Make sure your phone and PC are on the same Wi-Fi network and Windows Firewall allows `rqs-lite.exe`.
 
-## Credits
+## Credits & License
 
-Protocol and transfer core from [asulwer/rquickshare](https://github.com/asulwer/rquickshare), licensed under GPL-3.0.
+Protocol and transfer core from [asulwer/rquickshare](https://github.com/asulwer/rquickshare), licensed under GPL-3.0. This is an independent, unofficial derivative project.
