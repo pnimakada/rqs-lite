@@ -40,7 +40,6 @@ pub(crate) mod common {
     pub const SS_LEFT: u32 = 0x0;
     pub const SS_NOPREFIX: u32 = 0x80;
     pub const SS_ENDELLIPSIS: u32 = 0x4000;
-    pub const SS_PATHELLIPSIS: u32 = 0x8000;
 
     pub fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -111,9 +110,9 @@ pub(crate) mod common {
     pub fn force_foreground(hwnd: HWND) {
         unsafe {
             if IsIconic(hwnd).as_bool() {
-                ShowWindow(hwnd, SW_RESTORE);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
             } else {
-                ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_SHOW);
             }
 
             let fg = GetForegroundWindow();
@@ -130,10 +129,10 @@ pub(crate) mod common {
             if let Err(e) = BringWindowToTop(hwnd) {
                 log::debug!("BringWindowToTop failed: {e}");
             }
-            SetForegroundWindow(hwnd);
+            let _ = SetForegroundWindow(hwnd);
 
             if attached {
-                AttachThreadInput(cur_thread, fg_thread, false);
+                let _ = AttachThreadInput(cur_thread, fg_thread, false);
             }
         }
     }

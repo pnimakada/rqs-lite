@@ -151,6 +151,7 @@ impl AppConfig {
         }
     }
 
+    #[cfg(test)]
     pub fn visibility_index(&self) -> usize {
         match self.visibility {
             Visibility::Visible => 0,

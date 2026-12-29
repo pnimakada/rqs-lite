@@ -235,21 +235,6 @@ impl AppState {
                 self.select_visibility_combo(vis);
                 self.tray.set_visibility(vis);
             }
-            UiEvent::ConfigUpdated(cfg) => {
-                self.effective_device_name = cfg.effective_device_name();
-                self.download_dir = cfg.resolved_download_dir(&self.base_dir);
-                self.config = cfg;
-                self.populate_settings_controls();
-                self.update_banner_ui();
-                self.tray.set_visibility(self.config.visibility);
-                self.tray.set_auto_accept(self.config.auto_accept);
-            }
-            UiEvent::ShowWindow => {
-                force_foreground(self.hwnd);
-            }
-            UiEvent::ToastComplete { .. } => {
-                // Toast notifications are dispatched by the service task via notify.rs.
-            }
         }
     }
 
@@ -724,7 +709,7 @@ impl AppState {
         ] {
             if !font.is_invalid() {
                 unsafe {
-                    DeleteObject(HGDIOBJ(font.0));
+                    let _ = DeleteObject(HGDIOBJ(font.0));
                 }
                 *font = HFONT::default();
             }
@@ -789,6 +774,7 @@ fn insert_lv_column(lv: HWND, index: i32, title: &str, width: i32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_child(
     parent: HWND,
     hinstance: HINSTANCE,
@@ -1546,12 +1532,12 @@ pub fn run_ui_loop(
 
     if start_minimized {
         unsafe {
-            ShowWindow(hwnd, SW_HIDE);
+            let _ = ShowWindow(hwnd, SW_HIDE);
         }
     } else {
         force_foreground(hwnd);
         unsafe {
-            UpdateWindow(hwnd);
+            let _ = UpdateWindow(hwnd);
         }
     }
 
@@ -1562,7 +1548,7 @@ pub fn run_ui_loop(
             break;
         }
         unsafe {
-            TranslateMessage(&msg);
+            let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
@@ -1647,7 +1633,7 @@ unsafe extern "system" fn main_wndproc(
                 let state = unsafe { &mut *state_ptr };
                 if state.config.close_to_tray && !state.shutting_down {
                     unsafe {
-                        ShowWindow(hwnd, SW_HIDE);
+                        let _ = ShowWindow(hwnd, SW_HIDE);
                     }
                     return LRESULT(0);
                 }

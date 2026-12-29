@@ -53,7 +53,7 @@ impl PopupState {
             }
         }
         unsafe {
-            ShowWindow(hwnd, SW_HIDE);
+            let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
 }
@@ -289,7 +289,7 @@ impl ConsentPopup {
         if self.state.pending_id.as_deref() == Some(id) {
             self.state.pending_id = None;
             unsafe {
-                ShowWindow(self.hwnd, SW_HIDE);
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
         }
     }
@@ -306,13 +306,13 @@ impl ConsentPopup {
         }
         if !self.state.font_regular.is_invalid() {
             unsafe {
-                DeleteObject(HGDIOBJ(self.state.font_regular.0));
+                let _ = DeleteObject(HGDIOBJ(self.state.font_regular.0));
             }
             self.state.font_regular = HFONT::default();
         }
         if !self.state.font_semibold.is_invalid() {
             unsafe {
-                DeleteObject(HGDIOBJ(self.state.font_semibold.0));
+                let _ = DeleteObject(HGDIOBJ(self.state.font_semibold.0));
             }
             self.state.font_semibold = HFONT::default();
         }
@@ -379,7 +379,7 @@ unsafe extern "system" fn popup_wndproc(
                 state.respond(ChannelAction::RejectTransfer, hwnd);
             } else {
                 unsafe {
-                    ShowWindow(hwnd, SW_HIDE);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
                 }
             }
             LRESULT(0)

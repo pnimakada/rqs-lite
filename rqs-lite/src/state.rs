@@ -48,6 +48,7 @@ pub enum TransferKind {
 
 #[derive(Debug, Clone)]
 pub struct TransferRecord {
+    #[cfg(test)]
     pub id: String,
     pub sender_name: String,
     pub summary: String,
@@ -69,13 +70,17 @@ pub struct UiSnapshot {
 #[derive(Debug, Clone)]
 pub enum UiEvent {
     RequestConsent(PendingRequest),
-    DismissConsent { id: String },
+    DismissConsent {
+        id: String,
+    },
     TransferProgress(Option<ActiveTransfer>),
     TransferFinished(TransferRecord),
     VisibilityChanged(Visibility),
-    ConfigUpdated(AppConfig),
-    ShowWindow,
-    ToastComplete { sender_name: String, detail: String },
+    #[cfg(not(target_os = "windows"))]
+    ToastComplete {
+        sender_name: String,
+        detail: String,
+    },
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -201,6 +206,7 @@ pub fn transfer_record_from_message(
     };
 
     TransferRecord {
+        #[cfg(test)]
         id: msg.id.clone(),
         sender_name: sender_name(msg),
         summary,
