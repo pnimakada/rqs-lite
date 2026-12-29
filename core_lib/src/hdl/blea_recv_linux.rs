@@ -56,6 +56,7 @@ pub struct BleReceiverAdvertiser {
     name: String,
     sender: tokio::sync::broadcast::Sender<ChannelMessage>,
     visibility: watch::Receiver<Visibility>,
+    identity_salt: [u8; 16],
 }
 
 impl BleReceiverAdvertiser {
@@ -65,6 +66,7 @@ impl BleReceiverAdvertiser {
         name: String,
         sender: tokio::sync::broadcast::Sender<ChannelMessage>,
         visibility: watch::Receiver<Visibility>,
+        identity_salt: [u8; 16],
     ) -> Self {
         Self {
             endpoint_id,
@@ -72,6 +74,7 @@ impl BleReceiverAdvertiser {
             name,
             sender,
             visibility,
+            identity_salt,
         }
     }
 
@@ -101,11 +104,12 @@ impl BleReceiverAdvertiser {
         // takes extended advertising and room for it: `build_advertisement_header`
         // says why a channel offered without that is worse than none.
         let with_channel = |psm| {
-            ble_receiver::build_full_receiver_advertisement(
+            ble_receiver::build_full_receiver_advertisement_with_salt(
                 &self.endpoint_id,
                 self.device_type,
                 &self.name,
                 psm,
+                self.identity_salt,
             )
         };
         let l2cap = match L2capListener::bind().await {

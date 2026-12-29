@@ -3,6 +3,7 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-changed=assets/logo.png");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
@@ -25,7 +26,7 @@ fn main() {
         res.set("ProductName", "rqs-lite");
         res.set(
             "FileDescription",
-            "Unofficial portable Windows Quick Share tray app (LAN)",
+            "Unofficial portable Windows Quick Share app (Wi-Fi & Bluetooth)",
         );
         res.compile()
             .expect("failed to compile Windows icon resource");

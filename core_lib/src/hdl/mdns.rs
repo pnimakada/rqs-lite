@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
-use crate::utils::{device_name, gen_mdns_endpoint_info, gen_mdns_name, DeviceType};
+use crate::utils::{device_name, gen_mdns_endpoint_info_with_salt, gen_mdns_name, DeviceType};
 
 const INNER_NAME: &str = "MDnsServer";
 /// How long Temporarily visible lasts before it reverts to Invisible. A real
@@ -51,13 +51,16 @@ pub struct MDnsServer {
     reannounce_receiver: watch::Receiver<()>,
     // Kept so the service record can be rebuilt under a new name.
     endpoint_id: [u8; 4],
+    identity_salt: [u8; 16],
     service_port: u16,
     device_type: DeviceType,
 }
 
 impl MDnsServer {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         endpoint_id: [u8; 4],
+        identity_salt: [u8; 16],
         service_port: u16,
         ble_receiver: Receiver<()>,
         visibility_sender: Arc<Mutex<watch::Sender<Visibility>>>,
@@ -66,7 +69,12 @@ impl MDnsServer {
         reannounce_receiver: watch::Receiver<()>,
     ) -> Result<Self, anyhow::Error> {
         let device_type = DeviceType::Laptop;
-        let service_info = Self::build_service(endpoint_id, service_port, device_type.clone())?;
+        let service_info = Self::build_service(
+            endpoint_id,
+            identity_salt,
+            service_port,
+            device_type.clone(),
+        )?;
 
         Ok(Self {
             daemon: ServiceDaemon::new()?,
@@ -77,6 +85,7 @@ impl MDnsServer {
             device_name_receiver,
             reannounce_receiver,
             endpoint_id,
+            identity_salt,
             service_port,
             device_type,
         })
@@ -163,6 +172,7 @@ impl MDnsServer {
                     // register() again as the way to re-announce updated info.
                     let rebuilt = Self::build_service(
                         self.endpoint_id,
+                        self.identity_salt,
                         self.service_port,
                         self.device_type.clone(),
                     )?;
@@ -235,6 +245,7 @@ impl MDnsServer {
 
     fn build_service(
         endpoint_id: [u8; 4],
+        identity_salt: [u8; 16],
         service_port: u16,
         device_type: DeviceType,
     ) -> Result<ServiceInfo, anyhow::Error> {
@@ -242,7 +253,8 @@ impl MDnsServer {
         // The advertised *display* name, which the user can override.
         let display_name = device_name();
         info!("Broadcasting with: {display_name}");
-        let endpoint_info = gen_mdns_endpoint_info(device_type as u8, &display_name);
+        let endpoint_info =
+            gen_mdns_endpoint_info_with_salt(device_type as u8, &display_name, identity_salt);
 
         // The host record stays on the real hostname even after a rename. It is
         // a network name other hosts resolve, not something we display, and

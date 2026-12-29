@@ -128,15 +128,23 @@ pub fn device_name() -> String {
     truncate_device_name(&name)
 }
 
+#[allow(dead_code)]
 pub fn gen_mdns_endpoint_info(device_type: u8, device_name: &str) -> String {
+    gen_mdns_endpoint_info_with_salt(device_type, device_name, rand::rng().random())
+}
+
+pub fn gen_mdns_endpoint_info_with_salt(
+    device_type: u8,
+    device_name: &str,
+    identity_salt: [u8; 16],
+) -> String {
     let mut record = Vec::new();
 
     // 1 byte: Version(3 bits)|Visibility(1 bit)|Device Type(3 bits)|Reserved(1 bits)
     // Device types: unknown=0, phone=1, tablet=2, laptop=3
     record.push(device_type << 1);
 
-    let unknown_bytes = rand::rng().random::<[u8; 16]>();
-    record.extend_from_slice(&unknown_bytes);
+    record.extend_from_slice(&identity_salt);
 
     let device_name = truncate_device_name(device_name);
     let device_name = device_name.as_bytes();

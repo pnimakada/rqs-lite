@@ -22,12 +22,19 @@ pub enum TransferPhase {
     Transferring,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerTransport {
+    Wifi,
+    Bluetooth,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiscoveredPeer {
     pub id: String,
     pub name: String,
     pub addr: String,
     pub device_type: DeviceType,
+    pub transport: PeerTransport,
     pub qr_match: bool,
 }
 
@@ -50,6 +57,7 @@ pub enum ServiceCommand {
     SetDeviceName(Option<String>),
     SetDownloadPath(PathBuf),
     SetAutoAccept(bool),
+    SetNearbyAlerts(bool),
     Reannounce,
     StartDiscovery,
     StartQrDiscovery,
@@ -140,6 +148,10 @@ pub enum UiEvent {
         active: bool,
         qr_url: Option<String>,
     },
+    NearbyDeviceSharing,
+    ShowWindow,
+    StageFiles(Vec<PathBuf>),
+    RequestQuit,
     SendError(String),
     #[cfg(not(target_os = "windows"))]
     ToastComplete {
@@ -162,6 +174,25 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} MB", value / MB)
     } else {
         format!("{:.1} GB", value / GB)
+    }
+}
+
+pub fn format_speed(bytes_per_sec: f64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
+        return "0 B/s".to_string();
+    }
+    if bytes_per_sec < KB {
+        format!("{:.0} B/s", bytes_per_sec)
+    } else if bytes_per_sec < MB {
+        format!("{:.0} KB/s", bytes_per_sec / KB)
+    } else if bytes_per_sec < GB {
+        format!("{:.1} MB/s", bytes_per_sec / MB)
+    } else {
+        format!("{:.1} GB/s", bytes_per_sec / GB)
     }
 }
 
@@ -404,11 +435,17 @@ pub fn peer_from_endpoint(info: &EndpointInfo) -> Option<PeerUpdate> {
                 .clone()
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| info.id.clone());
+            let transport = if ip == "ble" {
+                PeerTransport::Bluetooth
+            } else {
+                PeerTransport::Wifi
+            };
             return Some(PeerUpdate::Upsert(DiscoveredPeer {
                 id: info.id.clone(),
                 name,
                 addr: format!("{ip}:{port}"),
                 device_type: info.rtype.clone().unwrap_or(DeviceType::Unknown),
+                transport,
                 qr_match: info.qr_match == Some(true),
             }));
         }
@@ -431,6 +468,10 @@ pub fn remove_peer(peers: &mut Vec<DiscoveredPeer>, id: &str) -> bool {
     peers.len() != before
 }
 
+/// Validates a flat list of file paths prior to sending.
+///
+/// Rejects missing paths and directories strictly; callers that support folder
+/// staging should expand directories first via [`expand_send_paths`].
 pub fn validate_send_files(paths: &[PathBuf]) -> Result<Vec<String>, String> {
     if paths.is_empty() {
         return Err("Select at least one file to send.".to_string());
@@ -449,26 +490,79 @@ fn dedup_key(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-pub fn collect_launch_files<I, S>(args: I) -> Vec<PathBuf>
-where
-    I: IntoIterator<Item = S>,
-    S: Into<PathBuf>,
-{
+const MAX_EXPANDED_SEND_FILES: usize = 500;
+
+fn expand_dir_recursive(dir: &Path, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
+    if out.len() >= MAX_EXPANDED_SEND_FILES {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        if out.len() >= MAX_EXPANDED_SEND_FILES {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            if seen.insert(dedup_key(&path)) {
+                out.push(path);
+            }
+        } else if meta.is_dir() {
+            expand_dir_recursive(&path, out, seen);
+        }
+    }
+}
+
+/// Recursively expands directories into regular file paths (capped at 500 files),
+/// skipping symlinks and unreadable entries, and deduplicating results.
+pub fn expand_send_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for arg in args {
-        let path: PathBuf = arg.into();
-        if path.is_file() && seen.insert(dedup_key(&path)) {
-            out.push(path);
+    for path in paths {
+        if out.len() >= MAX_EXPANDED_SEND_FILES {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            if seen.insert(dedup_key(path)) {
+                out.push(path.clone());
+            }
+        } else if meta.is_dir() {
+            expand_dir_recursive(path, &mut out, &mut seen);
         }
     }
     out
 }
 
+pub fn collect_launch_files<I, S>(args: I) -> Vec<PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<PathBuf>,
+{
+    let raw: Vec<PathBuf> = args.into_iter().map(Into::into).collect();
+    expand_send_paths(&raw)
+}
+
 pub fn merge_staged_files(staged: &mut Vec<PathBuf>, incoming: Vec<PathBuf>) {
     let mut seen: HashSet<PathBuf> = staged.iter().map(|p| dedup_key(p)).collect();
-    for path in incoming {
-        if path.is_file() && seen.insert(dedup_key(&path)) {
+    for path in expand_send_paths(&incoming) {
+        if seen.insert(dedup_key(&path)) {
             staged.push(path);
         }
     }
@@ -812,6 +906,17 @@ mod tests {
     }
 
     #[test]
+    fn format_speed_scales_units() {
+        assert_eq!(format_speed(0.0), "0 B/s");
+        assert_eq!(format_speed(-5.0), "0 B/s");
+        assert_eq!(format_speed(f64::NAN), "0 B/s");
+        assert_eq!(format_speed(512.0), "512 B/s");
+        assert_eq!(format_speed(820.0 * 1024.0), "820 KB/s");
+        assert_eq!(format_speed(24.5 * 1024.0 * 1024.0), "24.5 MB/s");
+        assert_eq!(format_speed(1.5 * 1024.0 * 1024.0 * 1024.0), "1.5 GB/s");
+    }
+
+    #[test]
     fn peer_from_endpoint_maps_upsert_remove_and_empty() {
         let up = EndpointInfo {
             fullname: "svc".to_string(),
@@ -830,7 +935,30 @@ mod tests {
                 name: "Pixel 9".to_string(),
                 addr: "192.168.1.50:5555".to_string(),
                 device_type: DeviceType::Phone,
+                transport: PeerTransport::Wifi,
                 qr_match: true,
+            }))
+        );
+
+        let ble_peer = EndpointInfo {
+            fullname: "ble-svc".to_string(),
+            id: "ABCD".to_string(),
+            name: Some("Galaxy S25".to_string()),
+            ip: Some("ble".to_string()),
+            port: Some("0".to_string()),
+            rtype: Some(DeviceType::Phone),
+            present: Some(true),
+            qr_match: Some(false),
+        };
+        assert_eq!(
+            peer_from_endpoint(&ble_peer),
+            Some(PeerUpdate::Upsert(DiscoveredPeer {
+                id: "ABCD".to_string(),
+                name: "Galaxy S25".to_string(),
+                addr: "ble:0".to_string(),
+                device_type: DeviceType::Phone,
+                transport: PeerTransport::Bluetooth,
+                qr_match: false,
             }))
         );
 
@@ -851,6 +979,7 @@ mod tests {
                 name: "peer-abc".to_string(),
                 addr: "[fe80::1]:9000".to_string(),
                 device_type: DeviceType::Unknown,
+                transport: PeerTransport::Wifi,
                 qr_match: false,
             }))
         );
@@ -877,6 +1006,7 @@ mod tests {
             name: "Phone".to_string(),
             addr: "10.0.0.2:1234".to_string(),
             device_type: DeviceType::Phone,
+            transport: PeerTransport::Wifi,
             qr_match: false,
         };
         upsert_peer(&mut peers, p1.clone());
@@ -896,6 +1026,7 @@ mod tests {
             name: "Tablet".to_string(),
             addr: "10.0.0.3:1234".to_string(),
             device_type: DeviceType::Tablet,
+            transport: PeerTransport::Bluetooth,
             qr_match: false,
         };
         upsert_peer(&mut peers, p2);
@@ -936,6 +1067,51 @@ mod tests {
         let mut staged = vec![f1.clone()];
         merge_staged_files(&mut staged, vec![f1.clone(), missing, sub, f2.clone()]);
         assert_eq!(staged, vec![f1, f2]);
+
+        fs::remove_dir_all(&dir).expect("clean up temp dir");
+    }
+
+    #[test]
+    fn expand_send_paths_walks_nested_dirs_and_deduplicates() {
+        let dir = temp_dir("expand");
+        let top_file = dir.join("a.txt");
+        let nested_dir = dir.join("nested");
+        let deep_dir = nested_dir.join("deep");
+        let nested_file = nested_dir.join("b.txt");
+        let deep_file = deep_dir.join("c.txt");
+        fs::create_dir_all(&deep_dir).unwrap();
+        fs::write(&top_file, b"a").unwrap();
+        fs::write(&nested_file, b"b").unwrap();
+        fs::write(&deep_file, b"c").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_file = dir.join("link.txt");
+            let link_dir = dir.join("link_dir");
+            std::os::unix::fs::symlink(&top_file, &link_file).unwrap();
+            std::os::unix::fs::symlink(&nested_dir, &link_dir).unwrap();
+        }
+
+        let expanded = expand_send_paths(&[
+            top_file.clone(),
+            dir.clone(),
+            nested_file.clone(),
+            dir.join("does_not_exist.txt"),
+        ]);
+        assert_eq!(
+            expanded,
+            vec![top_file.clone(), nested_file.clone(), deep_file.clone()]
+        );
+
+        let launch_expanded = collect_launch_files([nested_dir.as_os_str()]);
+        assert_eq!(
+            launch_expanded,
+            vec![nested_file.clone(), deep_file.clone()]
+        );
+
+        let mut staged = vec![top_file.clone()];
+        merge_staged_files(&mut staged, vec![nested_dir]);
+        assert_eq!(staged, vec![top_file, nested_file, deep_file]);
 
         fs::remove_dir_all(&dir).expect("clean up temp dir");
     }

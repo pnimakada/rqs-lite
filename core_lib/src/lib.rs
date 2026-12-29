@@ -209,6 +209,7 @@ impl RQS {
         self.ctoken = Some(ctoken.clone());
 
         let endpoint_id: Vec<u8> = rand::rng().sample_iter(Alphanumeric).take(4).collect();
+        let identity_salt: [u8; 16] = rand::rng().random();
         // Bind dual-stack so peers can reach us over IPv4 or IPv6. If the
         // platform won't hand us a dual-stack socket, fall back to IPv4-only
         // rather than failing to start.
@@ -261,6 +262,7 @@ impl RQS {
         // Start MDnsServer in own "task"
         let mut mdns = MDnsServer::new(
             endpoint_id[..4].try_into()?,
+            identity_salt,
             binded_addr.port(),
             self.ble_sender.subscribe(),
             self.visibility_sender.clone(),
@@ -301,6 +303,7 @@ impl RQS {
                 // phone is connected, since `StopAdvertising` drops connected
                 // GATT clients and would cut an inbound transfer.
                 self.visibility_receiver.clone(),
+                identity_salt,
             );
             let ctk = ctoken.clone();
             tracker.spawn(async move {

@@ -12,18 +12,18 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 log = "0.4"
-# Disable `experimental` (BLE GATT + Wi-Fi Direct) so the device advertises
-# cleanly over LAN mDNS without duplicate BLE entries or BLE bandwidth-upgrade
-# stalls on port 8899/hotspot, and to keep the binary small and fast.
-rqs_lib = { path = "../core_lib", default-features = false }
+# Enable default `experimental` feature (BLE GATT + Wi-Fi Direct / Windows Mobile Hotspot).
+rqs_lib = { path = "../core_lib" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "signal"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "system_fonts"] }
 png = "0.18"
 qrcodegen = "1.8"
+raw-window-handle = "0.6"
 tauri-winrt-notification = "0.8"
 tray-icon = "0.25"
 windows = { version = "0.62", features = [

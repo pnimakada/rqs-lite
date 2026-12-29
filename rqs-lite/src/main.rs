@@ -117,7 +117,10 @@ async fn run_service_loop(
     mut event_rx: broadcast::Receiver<ChannelMessage>,
     message_sender: broadcast::Sender<ChannelMessage>,
     send_tx: mpsc::Sender<SendInfo>,
+    mut ble_rx: broadcast::Receiver<()>,
     mut cmd_rx: mpsc::UnboundedReceiver<ServiceCommand>,
+    initial_visibility: Visibility,
+    initial_nearby_alerts: bool,
     auto_accept: Arc<AtomicBool>,
     download_dir: Arc<Mutex<std::path::PathBuf>>,
     #[cfg(target_os = "windows")] ui_tx: Arc<Mutex<Option<win32::UiHandle>>>,
@@ -127,6 +130,15 @@ async fn run_service_loop(
     let mut gate = ProgressGate::default();
     let (discovery_tx, mut discovery_rx) = broadcast::channel::<EndpointInfo>(32);
     let mut outbound_contexts: HashMap<String, OutboundContext> = HashMap::new();
+    let mut visibility_rx = rqs
+        .visibility_sender
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .subscribe();
+    let mut current_visibility = initial_visibility;
+    let mut nearby_alerts_enabled = initial_nearby_alerts;
+    let mut ble_closed = false;
+    let mut visibility_closed = false;
 
     loop {
         tokio::select! {
@@ -137,6 +149,7 @@ async fn run_service_loop(
                 match cmd {
                     ServiceCommand::SetVisibility(vis) => {
                         log::info!("Visibility changed to {vis:?}");
+                        current_visibility = vis;
                         rqs.change_visibility(vis);
                         emit_ui(&ui_tx, UiEvent::VisibilityChanged(vis));
                     }
@@ -154,6 +167,11 @@ async fn run_service_loop(
                     ServiceCommand::SetAutoAccept(enabled) => {
                         log::info!("Auto-accept set to {enabled}");
                         auto_accept.store(enabled, Ordering::Relaxed);
+                    }
+                    ServiceCommand::SetNearbyAlerts(enabled) => {
+                        log::info!("Nearby alerts set to {enabled}");
+                        nearby_alerts_enabled = enabled;
+                        rqs.set_nearby_alerts(enabled);
                     }
                     ServiceCommand::Reannounce => {
                         log::info!("Re-announcing on local network");
@@ -539,6 +557,37 @@ async fn run_service_loop(
                     _ => {}
                 }
             }
+            ble_evt = ble_rx.recv(), if !ble_closed => {
+                match ble_evt {
+                    Ok(()) => {
+                        if current_visibility == Visibility::Invisible && nearby_alerts_enabled {
+                            log::info!("Nearby device sharing detected while hidden");
+                            emit_ui(&ui_tx, UiEvent::NearbyDeviceSharing);
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        log::debug!("Skipped {skipped} BLE nearby-alert notifications");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        ble_closed = true;
+                    }
+                }
+            }
+            vis_changed = visibility_rx.changed(), if !visibility_closed => {
+                match vis_changed {
+                    Ok(()) => {
+                        let vis = *visibility_rx.borrow_and_update();
+                        if vis != current_visibility {
+                            log::info!("Visibility auto-updated to {vis:?}");
+                            current_visibility = vis;
+                            emit_ui(&ui_tx, UiEvent::VisibilityChanged(vis));
+                        }
+                    }
+                    Err(_) => {
+                        visibility_closed = true;
+                    }
+                }
+            }
         }
     }
 }
@@ -602,6 +651,7 @@ fn main() -> Result<()> {
     if let Some(name) = cfg.device_name.clone() {
         rqs.set_device_name(Some(name));
     }
+    rqs.set_nearby_alerts(cfg.nearby_alerts);
 
     let message_sender = rqs.message_sender.clone();
     // Subscribe BEFORE `rqs.run()` so no early transfer event can be missed.
@@ -616,9 +666,10 @@ fn main() -> Result<()> {
 
     let auto_accept_for_loop = Arc::clone(&auto_accept);
     let download_dir_for_loop = Arc::clone(&download_dir_shared);
+    let initial_nearby_alerts = cfg.nearby_alerts;
 
     let service_handle = rt.spawn(async move {
-        let (send_tx, _ble_rx) = match rqs.run().await {
+        let (send_tx, ble_rx) = match rqs.run().await {
             Ok(c) => c,
             Err(e) => {
                 log::error!("RQS failed to start: {e}");
@@ -632,7 +683,10 @@ fn main() -> Result<()> {
             event_rx,
             message_sender,
             send_tx,
+            ble_rx,
             cmd_rx,
+            startup_vis,
+            initial_nearby_alerts,
             auto_accept_for_loop,
             download_dir_for_loop,
             ui_tx_for_loop,
@@ -655,7 +709,7 @@ fn main() -> Result<()> {
             launch_files,
         };
         let ui_tx_setter = Arc::clone(&ui_tx);
-        if let Err(e) = win32::run_ui_loop(snapshot, base_dir, cfg_path, cmd_tx.clone(), move |h| {
+        if let Err(e) = win32::run_app(snapshot, base_dir, cfg_path, cmd_tx.clone(), move |h| {
             *ui_tx_setter.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
         }) {
             log::error!("UI loop exited with error: {e}");

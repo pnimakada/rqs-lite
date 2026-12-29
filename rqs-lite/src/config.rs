@@ -5,6 +5,14 @@ use anyhow::{Context, Result};
 use rqs_lib::Visibility;
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AppTheme {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -26,6 +34,10 @@ pub struct AppConfig {
     pub close_to_tray: bool,
     /// Register an Explorer context menu entry ("Send with rqs-lite").
     pub shell_context_menu: bool,
+    /// Alert when a nearby device is sharing over BLE while hidden.
+    pub nearby_alerts: bool,
+    /// UI color theme preference.
+    pub theme: AppTheme,
     /// Optional log filter override (e.g. `"info"`, `"debug"`).
     pub log_level: Option<String>,
 }
@@ -42,6 +54,8 @@ impl Default for AppConfig {
             start_minimized: false,
             close_to_tray: true,
             shell_context_menu: true,
+            nearby_alerts: true,
+            theme: AppTheme::System,
             log_level: None,
         }
     }
@@ -163,6 +177,7 @@ impl AppConfig {
         }
     }
 
+    #[cfg(test)]
     pub fn visibility_from_index(idx: usize) -> Visibility {
         match idx {
             0 => Visibility::Visible,
@@ -243,6 +258,8 @@ mod tests {
         assert!(!cfg.start_minimized);
         assert!(cfg.close_to_tray);
         assert!(cfg.shell_context_menu);
+        assert!(cfg.nearby_alerts);
+        assert_eq!(cfg.theme, AppTheme::System);
         assert_eq!(cfg.log_level, None);
     }
 
@@ -326,6 +343,8 @@ mod tests {
             start_minimized: true,
             close_to_tray: false,
             shell_context_menu: false,
+            nearby_alerts: false,
+            theme: AppTheme::Dark,
             log_level: Some("debug".to_string()),
         };
 
@@ -340,7 +359,17 @@ mod tests {
         assert_eq!(loaded.start_minimized, original.start_minimized);
         assert_eq!(loaded.close_to_tray, original.close_to_tray);
         assert_eq!(loaded.shell_context_menu, original.shell_context_menu);
+        assert_eq!(loaded.nearby_alerts, original.nearby_alerts);
+        assert_eq!(loaded.theme, original.theme);
         assert_eq!(loaded.log_level, original.log_level);
+
+        // Also verify Light theme roundtrip.
+        let light_cfg = AppConfig {
+            theme: AppTheme::Light,
+            ..Default::default()
+        };
+        light_cfg.save(&path).expect("save light config");
+        assert_eq!(AppConfig::load(&path).theme, AppTheme::Light);
 
         fs::remove_dir_all(&dir).expect("clean up temp dir");
     }
@@ -357,6 +386,8 @@ mod tests {
         assert!(loaded.auto_accept);
         assert!(loaded.close_to_tray);
         assert!(loaded.shell_context_menu);
+        assert!(loaded.nearby_alerts);
+        assert_eq!(loaded.theme, AppTheme::System);
 
         fs::write(&path, r#"{"visible": true}"#).expect("write legacy true");
         let loaded_true = AppConfig::load(&path);
@@ -380,6 +411,8 @@ mod tests {
         let loaded = AppConfig::load(&path);
         assert_eq!(loaded.visibility, Visibility::Visible);
         assert!(loaded.shell_context_menu);
+        assert!(loaded.nearby_alerts);
+        assert_eq!(loaded.theme, AppTheme::System);
         assert!(path.exists());
 
         fs::remove_dir_all(&dir).expect("clean up temp dir");
@@ -397,6 +430,8 @@ mod tests {
         assert!(!loaded.auto_accept);
         assert!(loaded.close_to_tray);
         assert!(loaded.shell_context_menu);
+        assert!(loaded.nearby_alerts);
+        assert_eq!(loaded.theme, AppTheme::System);
 
         fs::remove_dir_all(&dir).expect("clean up temp dir");
     }

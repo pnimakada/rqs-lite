@@ -206,6 +206,7 @@ pub struct BleReceiverAdvertiser {
     /// Hidden means not discoverable over Bluetooth either: the advertisement
     /// is paused while hidden, except under a phone that is already connected.
     visibility: tokio::sync::watch::Receiver<crate::hdl::Visibility>,
+    identity_salt: [u8; 16],
 }
 
 impl BleReceiverAdvertiser {
@@ -215,6 +216,7 @@ impl BleReceiverAdvertiser {
         name: String,
         sender: tokio::sync::broadcast::Sender<crate::channel::ChannelMessage>,
         visibility: tokio::sync::watch::Receiver<crate::hdl::Visibility>,
+        identity_salt: [u8; 16],
     ) -> Self {
         Self {
             endpoint_id,
@@ -222,6 +224,7 @@ impl BleReceiverAdvertiser {
             name,
             sender,
             visibility,
+            identity_salt,
         }
     }
 
@@ -233,11 +236,12 @@ impl BleReceiverAdvertiser {
         //    name, which is what the phone needs to build a listable
         //    ShareTarget. Serving the *fast* form here was why the phone read us
         //    successfully and still never listed us.
-        let full_advertisement = ble_receiver::build_full_receiver_advertisement(
+        let full_advertisement = ble_receiver::build_full_receiver_advertisement_with_salt(
             &self.endpoint_id,
             self.device_type,
             &self.name,
             None,
+            self.identity_salt,
         );
         let header = ble_receiver::build_advertisement_header(&full_advertisement, None);
 
@@ -1760,8 +1764,14 @@ mod tests {
         let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
         let (visibility, watcher) = tokio::sync::watch::channel(Visibility::Visible);
         let (sender, _) = tokio::sync::broadcast::channel(8);
-        let receiver =
-            BleReceiverAdvertiser::new([1, 2, 3, 4], 3, "rqs-test".to_string(), sender, watcher);
+        let receiver = BleReceiverAdvertiser::new(
+            [1, 2, 3, 4],
+            3,
+            "rqs-test".to_string(),
+            sender,
+            watcher,
+            [0u8; 16],
+        );
         let ctk = CancellationToken::new();
         let run = tokio::spawn({
             let ctk = ctk.clone();

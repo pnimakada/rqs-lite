@@ -1,31 +1,32 @@
 #[cfg(target_os = "windows")]
-mod autostart;
+pub mod autostart;
 #[cfg(target_os = "windows")]
-mod dialogs;
+pub mod dialogs;
 #[cfg(target_os = "windows")]
-mod main_window;
+pub mod ipc;
 #[cfg(target_os = "windows")]
-mod popup;
-#[cfg(target_os = "windows")]
-mod qr_window;
+pub mod popup;
 #[cfg(target_os = "windows")]
 pub mod shell_menu;
 #[cfg(target_os = "windows")]
-mod tray;
+pub mod tray;
+#[cfg(target_os = "windows")]
+mod ui;
 
 #[cfg(target_os = "windows")]
-pub use main_window::{run_ui_loop, SingleInstanceGuard, UiHandle};
+pub use ipc::{SingleInstanceGuard, UiHandle};
 #[cfg(target_os = "windows")]
-pub(crate) use qr_window::QrWindow;
+pub use ui::run_app;
 
 #[cfg(target_os = "windows")]
 pub(crate) mod common {
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         CreateFontW, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
         FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS,
     };
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
@@ -36,16 +37,19 @@ pub(crate) mod common {
     pub const MAIN_WINDOW_CLASS: &str = "RQuickShareLiteMainWindow";
     pub const MAIN_WINDOW_TITLE: &str = "rqs-lite";
     pub const POPUP_WINDOW_CLASS: &str = "RQuickShareLiteConsentPopup";
-    pub const QR_WINDOW_CLASS: &str = "RqsLiteQrWindow";
     pub const COPYDATA_TAG_FILES: usize = 0x5251_5346;
 
+    #[allow(dead_code)]
     pub const WM_APP_UI_EVENT: u32 = WM_APP + 1;
     pub const WM_APP_TRAY_EVENT: u32 = WM_APP + 2;
     pub const WM_APP_SHOW_WINDOW: u32 = WM_APP + 3;
+    pub const WM_APP_HELPER_EVENT: u32 = WM_APP + 4;
+    pub const WM_APP_HELPER_QUIT: u32 = WM_APP + 5;
 
     // Win32 static control styles (defined in Win32_System_SystemServices,
     // which is not enabled as a separate windows crate feature).
     pub const SS_LEFT: u32 = 0x0;
+    #[allow(dead_code)]
     pub const SS_CENTER: u32 = 0x1;
     pub const SS_NOPREFIX: u32 = 0x80;
     pub const SS_ENDELLIPSIS: u32 = 0x4000;
@@ -103,6 +107,7 @@ pub(crate) mod common {
         }
     }
 
+    #[allow(dead_code)]
     pub fn get_window_text(hwnd: HWND) -> String {
         let len = unsafe { GetWindowTextLengthW(hwnd) };
         if len <= 0 {
@@ -146,6 +151,7 @@ pub(crate) mod common {
         }
     }
 
+    #[allow(dead_code)]
     pub fn visibility_label(vis: rqs_lib::Visibility) -> &'static str {
         match vis {
             rqs_lib::Visibility::Visible => "Always visible",
@@ -154,6 +160,7 @@ pub(crate) mod common {
         }
     }
 
+    #[allow(dead_code)]
     pub fn device_type_label(dt: rqs_lib::DeviceType) -> &'static str {
         match dt {
             rqs_lib::DeviceType::Phone => "Phone",
@@ -161,5 +168,25 @@ pub(crate) mod common {
             rqs_lib::DeviceType::Laptop => "Laptop",
             rqs_lib::DeviceType::Unknown => "Device",
         }
+    }
+
+    pub fn is_system_dark_mode() -> bool {
+        let mut val: u32 = 1;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let err = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+                w!("AppsUseLightTheme"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut val as *mut u32).cast()),
+                Some(&mut size),
+            )
+        };
+        if err != ERROR_SUCCESS || size != std::mem::size_of::<u32>() as u32 {
+            return false;
+        }
+        val == 0
     }
 }

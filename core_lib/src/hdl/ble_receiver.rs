@@ -234,7 +234,7 @@ fn service_id_hash() -> Vec<u8> {
 /// The advertisement puts this whole block behind one length byte, so the name
 /// only gets what is left after the 18 bytes in front of it, cut on a char
 /// boundary so it stays valid UTF-8.
-fn build_endpoint_info_full(device_type: u8, name: &str) -> Vec<u8> {
+fn build_endpoint_info_full(device_type: u8, name: &str, identity_salt: [u8; 16]) -> Vec<u8> {
     const MAX_NAME_LEN: usize = u8::MAX as usize - 18;
     let mut len = name.len().min(MAX_NAME_LEN);
     while !name.is_char_boundary(len) {
@@ -243,8 +243,7 @@ fn build_endpoint_info_full(device_type: u8, name: &str) -> Vec<u8> {
 
     let mut info = Vec::new();
     info.push(device_type << 1);
-    let salt_and_meta: [u8; 16] = rand::random();
-    info.extend_from_slice(&salt_and_meta);
+    info.extend_from_slice(&identity_salt);
     info.push(len as u8);
     info.extend_from_slice(&name.as_bytes()[..len]);
     info
@@ -294,15 +293,29 @@ fn build_medium_advertisement_full(
 /// The full BleAdvertisement to serve from the slot-0 GATT characteristic.
 /// `psm` is the L2CAP channel we take connections on, if there is one; the
 /// header carries it too, and google/nearby takes it from either.
+pub fn build_full_receiver_advertisement_with_salt(
+    endpoint_id: &[u8; 4],
+    device_type: u8,
+    name: &str,
+    psm: Option<u16>,
+    identity_salt: [u8; 16],
+) -> Vec<u8> {
+    let endpoint_info = build_endpoint_info_full(device_type, name, identity_salt);
+    let data = build_connections_advertisement_full(endpoint_id, &endpoint_info);
+    build_medium_advertisement_full(&data, &device_token(), psm)
+}
+
+/// The full BleAdvertisement to serve from the slot-0 GATT characteristic.
+/// `psm` is the L2CAP channel we take connections on, if there is one; the
+/// header carries it too, and google/nearby takes it from either.
+#[allow(dead_code)]
 pub fn build_full_receiver_advertisement(
     endpoint_id: &[u8; 4],
     device_type: u8,
     name: &str,
     psm: Option<u16>,
 ) -> Vec<u8> {
-    let endpoint_info = build_endpoint_info_full(device_type, name);
-    let data = build_connections_advertisement_full(endpoint_id, &endpoint_info);
-    build_medium_advertisement_full(&data, &device_token(), psm)
+    build_full_receiver_advertisement_with_salt(endpoint_id, device_type, name, psm, rand::random())
 }
 
 // ---- Parsing a peer's advertisement (the send path) ------------------------
@@ -718,7 +731,7 @@ mod tests {
     fn a_long_name_still_fits_the_length_byte() {
         // 3-byte characters, so the cut has to land between them.
         let name = "名".repeat(200);
-        let info = build_endpoint_info_full(3, &name);
+        let info = build_endpoint_info_full(3, &name, [0u8; 16]);
         assert!(info.len() <= u8::MAX as usize);
         assert!(std::str::from_utf8(&info[18..]).is_ok());
 
@@ -806,5 +819,20 @@ mod tests {
     #[test]
     fn device_token_is_two_bytes() {
         assert_eq!(device_token().len(), 2);
+    }
+
+    #[test]
+    fn mdns_and_ble_share_identical_endpoint_info_bytes_for_same_salt() {
+        let salt = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let mdns_b64 = crate::utils::gen_mdns_endpoint_info_with_salt(3, "MyPC", salt);
+        let mdns_bytes = URL_SAFE_NO_PAD.decode(&mdns_b64).unwrap();
+
+        let ble_adv = build_full_receiver_advertisement_with_salt(b"ABCD", 3, "MyPC", None, salt);
+        let data_size = u32::from_be_bytes(ble_adv[4..8].try_into().unwrap()) as usize;
+        let data = &ble_adv[8..8 + data_size];
+        let info_len = data[8] as usize;
+        let ble_endpoint_info = &data[9..9 + info_len];
+
+        assert_eq!(ble_endpoint_info, mdns_bytes.as_slice());
     }
 }
